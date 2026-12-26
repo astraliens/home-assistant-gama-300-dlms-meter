@@ -1,10 +1,4 @@
-"""Pure DeviceInfo builder shared by all entity platforms.
-
-No I/O here: callers pass already-cached, already-read values (the
-normalized LDN manufacturer FLAG ID and the raw config OBIS strings) and get
-back a DeviceInfo dict. The bundled catalog is the only file this module
-touches, and only once (see _load_catalog below).
-"""
+"""Build DeviceInfo from values that were already read; no meter I/O."""
 from __future__ import annotations
 
 import json
@@ -19,9 +13,8 @@ _CATALOG_PATH = Path(__file__).parent / "dlms_read_data" / "dlms_device_catalog.
 _ALLOWED_ROOT_KEYS = {"schema_version", "manufacturers", "model_matchers"}
 _SUPPORTED_SCHEMA_VERSION = 1
 
-# Vendors whose 1.0.96.1.2.255 is a hardware/order configuration code safe to
-# surface as hw_version. Not a general OBIS->field rule: adding a vendor here
-# is a deliberate per-vendor decision, not something the catalog JSON grants.
+# Vendors whose 1.0.96.1.2.255 is a hardware configuration code that can be
+# shown as hw_version.
 _HW_VERSION_FLAG_IDS = frozenset({"EGM"})
 
 
@@ -64,12 +57,9 @@ def _validate_model_matchers(value: Any) -> list[dict[str, str]]:
 
 @lru_cache(maxsize=1)
 def _load_catalog() -> tuple[dict[str, str], list[dict[str, str]]]:
-    """Load and strictly validate the bundled catalog once per process.
+    """Load and validate the bundled catalog once.
 
-    Any problem (missing file, bad JSON, wrong schema version, unexpected
-    key, planning-only data) falls back to an empty catalog: manufacturer
-    then shows as the raw FLAG ID and model is omitted, but setup never
-    fails because of this asset.
+    On any problem an empty catalog is used, so setup never fails because of it.
     """
     try:
         raw = json.loads(_CATALOG_PATH.read_text(encoding="utf-8"))
@@ -90,19 +80,12 @@ def _load_catalog() -> tuple[dict[str, str], list[dict[str, str]]]:
 
 
 def preload_catalog() -> None:
-    """Populate the catalog cache now, off the event loop.
-
-    build_device_info() (via resolve_manufacturer()/resolve_model()) would
-    otherwise do this filesystem read lazily on whatever call happens first,
-    typically an entity's device_info property accessed synchronously in the
-    event loop during platform setup. Call this once from an executor job
-    during config entry setup, before any entity is added.
-    """
+    """Load the catalog from an executor job, so the file is not read in the event loop."""
     _load_catalog()
 
 
 def _extract_bytes(value: Any) -> bytes | None:
-    """bytes-like -> bytes, without the repr/hex risk of a bare str(value)."""
+    """Return bytes for a bytes-like value, or None. str(value) would give a repr."""
     if isinstance(value, bytes):
         return value
     if isinstance(value, bytearray):
@@ -117,11 +100,7 @@ def _extract_bytes(value: Any) -> bytes | None:
 
 
 def normalize_ldn_flag_id(raw: Any) -> str | None:
-    """First three ASCII letters of a logical device name, canonicalized to uppercase.
-
-    Returns None for anything that is not confidently a FLAG ID: wrong type,
-    undecodable bytes, too short, non-letters, or control characters.
-    """
+    """First three letters of a logical device name in upper case, or None."""
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, str):
@@ -147,7 +126,7 @@ def normalize_ldn_flag_id(raw: Any) -> str | None:
 
 
 def normalize_config_value(raw: Any) -> str | None:
-    """Config OBIS value -> a clean str, or None for empty/invalid input."""
+    """Config OBIS value as a clean str, or None if empty or invalid."""
     if raw is None or isinstance(raw, bool):
         return None
     if isinstance(raw, (bytes, bytearray)):
@@ -164,7 +143,7 @@ def normalize_config_value(raw: Any) -> str | None:
 
 
 def resolve_manufacturer(flag_id: str | None) -> str | None:
-    """Catalog display name for an unambiguous FLAG ID; raw code otherwise."""
+    """Manufacturer name for a FLAG ID, or the code itself if unknown."""
     if not flag_id:
         return None
     manufacturers, _ = _load_catalog()
@@ -172,7 +151,7 @@ def resolve_manufacturer(flag_id: str | None) -> str | None:
 
 
 def resolve_model(flag_id: str | None, model_id: str | None) -> str | None:
-    """Model name from a runtime-enabled matcher scoped to flag_id, or None."""
+    """Model name from the catalog for this vendor, or None."""
     if not flag_id or not model_id:
         return None
     _, model_matchers = _load_catalog()
@@ -185,7 +164,7 @@ def resolve_model(flag_id: str | None, model_id: str | None) -> str | None:
 
 
 def resolve_hw_version(flag_id: str | None, hw_config_raw: Any) -> str | None:
-    """Normalized 1.0.96.1.2.255, only for vendors with an explicit opt-in."""
+    """Hardware version, only for vendors in _HW_VERSION_FLAG_IDS."""
     if flag_id not in _HW_VERSION_FLAG_IDS:
         return None
     return normalize_config_value(hw_config_raw)
@@ -201,12 +180,7 @@ def build_device_info(
     serial_number_raw: Any = None,
     sw_version_raw: Any = None,
 ) -> dict[str, Any]:
-    """Pure DeviceInfo builder. Optional keys are omitted, never None.
-
-    identifiers/name are passed through unchanged (registry identity is not
-    this module's concern). Everything else is derived only from the given
-    cached values, so the result does not depend on read order or timing.
-    """
+    """Build DeviceInfo. Keys without a value are left out, never set to None."""
     info: dict[str, Any] = {"identifiers": identifiers, "name": name}
 
     manufacturer = resolve_manufacturer(flag_id)

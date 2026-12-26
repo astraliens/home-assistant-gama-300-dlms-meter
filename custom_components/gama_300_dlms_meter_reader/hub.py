@@ -1,4 +1,4 @@
-"""Hub that owns the DLMS meter session for a config entry."""
+"""Hub that owns the DLMS meter session of a config entry."""
 from __future__ import annotations
 
 import logging
@@ -6,15 +6,16 @@ import logging
 from homeassistant.core import HomeAssistant
 
 from .capabilities import discover_capabilities as _discover_capabilities
+from .connection import ConnectionSettings, display_base
 from .device_info import build_device_info as _build_device_info
 from .dlms_read_data.MeterClient import MeterClient
-from .const import build_device_identifier
+from .const import TRANSPORT_TCP, build_device_identifier
 
 _LOGGER = logging.getLogger(__name__)
 
 
 class ReconfigureWrongMeterError(Exception):
-    """Raised by reconfigure_probe() when the candidate is a different meter."""
+    """The probed address answers as a different meter."""
 
     def __init__(self, serial) -> None:
         super().__init__(f"candidate reports serial {serial!r}")
@@ -22,15 +23,12 @@ class ReconfigureWrongMeterError(Exception):
 
 
 class Hub:
-    """Owns one MeterClient session per config entry.
+    """One MeterClient session per config entry.
 
-    Construction does no network I/O. connect/disconnect/read are blocking —
-    call them through the executor from async code.
+    connect, disconnect and read block, so call them through the executor.
     """
 
-    # OBIS -> raw config metadata key consumed by device_info.build_device_info().
-    # Keyed by OBIS because the field name is an implementation detail, not
-    # a 1:1 DeviceInfo mapping (e.g. model_id_raw feeds both model_id and model).
+    # OBIS to build_device_info() argument name.
     _DEVICE_INFO_OBIS = {
         "1.0.96.1.1.255": "model_id_raw",
         "1.0.96.1.2.255": "hw_config_raw",
@@ -38,67 +36,55 @@ class Hub:
         "1.0.0.2.0.255": "sw_version_raw",
     }
 
-    # Same OBIS as _DEVICE_INFO_OBIS["serial_number"]; attribute index from meter_param.json.
+    # The serial_number_raw OBIS above; attribute index from meter_param.json.
     _SERIAL_OBIS = "1.0.0.0.0.255"
     _SERIAL_OBIS_ATTR = 2
 
     def __init__(
         self,
         hass: HomeAssistant,
-        host: str,
-        port: int,
-        serial: int,
+        connection: ConnectionSettings,
+        meter_serial: int,
         entity_type: str,
-        display_host: str | None = None,
+        display_name: str | None = None,
     ) -> None:
-        """Init hub.
+        """display_name replaces the address in the device name and the "IP" suffix.
 
-        display_host overrides host for the device name and the "IP" entity
-        suffix only; it never affects the connection or the meter identity.
-        Reconfigure freezes it the first time the real host changes.
+        It does not change the connection or the meter identity.
         """
-        self._host = host
-        self._port = port
-        self._serial = serial
+        self.connection = connection
+        self._serial = meter_serial
         self._hass = hass
-        self.meter_client = MeterClient(host, port, serial)
-        self._display_host = display_host or host
-        self._name = "DLMS Meter " + self._display_host
+        self.meter_client = MeterClient(connection, meter_serial)
+        label = display_base(connection, meter_serial, display_name)
+        self._name = "DLMS Meter " + label
         self._entity_type = entity_type.lower()
 
-        # Identity (unique_id, device identifiers) is always the serial, independent
-        # of entity_type, so it survives host/port changes. display_suffix is the
-        # separate, purely cosmetic name suffix users already rely on.
-        self.identity_key = str(serial)
+        # Identity is always the meter serial; display_suffix only changes names.
+        self.identity_key = str(meter_serial)
         self.display_suffix: str | None = None
 
         if self._entity_type == "ip":
-            self.display_suffix = self._display_host.lower()
+            self.display_suffix = label.lower()
         elif self._entity_type == "serial":
-            self.display_suffix = str(serial)
-            self._name = "DLMS Meter " + self._display_host + " (" + str(serial) + ")"
+            self.display_suffix = str(meter_serial)
+            # Do not repeat the serial if the label already is the serial.
+            is_host = connection.transport == TRANSPORT_TCP and not display_name
+            if is_host or label != str(meter_serial):
+                self._name += f" ({meter_serial})"
 
         self.meters = [
             DLMSMeter(f"{self.identity_key}_1", f"{self._name}", self),
         ]
 
-        # Raw config OBIS values, keyed by the names build_device_info() expects.
-        # Populated by the config coordinator; consumed by build_device_info().
+        # Config values for build_device_info(), filled by the config coordinator.
         self._config_metadata: dict[str, str] = {}
 
-        # Capability snapshot from the most recent probe/connect performed by
-        # this Hub instance (test_connection, reconfigure_probe, or
-        # read_serial_after_connect); None until one of them has run. Not
-        # touched by the normal read_all_data()/read_all_config() poll path.
+        # Capabilities found by the last probe; normal polling does not change it.
         self.last_probe_capabilities: dict | None = None
 
     def discover_capabilities(self) -> dict:
-        """Capability snapshot derived from this session's association view.
-
-        Pure aside from list_available_obis(), which itself does no I/O (the
-        view was already fetched by connect()). Never raises: an unreadable
-        view just yields empty capability lists instead of failing setup.
-        """
+        """Capabilities from the association view; empty lists if it cannot be read."""
         try:
             available = self.meter_client.list_available_obis()
         except Exception:  # pylint: disable=broad-except
@@ -106,7 +92,7 @@ class Hub:
         return _discover_capabilities(available)
 
     def update_device_info(self, config_items) -> None:
-        """Refresh cached config metadata from a config read; skip empty so partial reads keep prior values."""
+        """Cache config values; empty ones keep the previous value."""
         for item in config_items:
             field = self._DEVICE_INFO_OBIS.get(item.get("meter_param"))
             if field is None:
@@ -116,10 +102,7 @@ class Hub:
                 self._config_metadata[field] = value
 
     def build_device_info(self) -> dict:
-        """Shared DeviceInfo for every entity/platform on this device.
-
-        Pure aside from reading already-cached state: no DLMS I/O here.
-        """
+        """DeviceInfo shared by all entities, built from cached values."""
         return _build_device_info(
             identifiers={build_device_identifier(self.identity_key)},
             name=self._name,
@@ -129,33 +112,21 @@ class Hub:
 
     @property
     def endpoint_label(self) -> str:
-        """Current connection endpoint for the diagnostic Connection sensor.
-
-        TCP host:port for now; a future serial transport supplies its own
-        device path here instead, without the sensor knowing the difference.
-        """
-        return f"{self._host}:{self._port}"
+        """TCP host:port or the serial device path."""
+        return self.connection.endpoint_label
 
     @property
     def manufacturer_name(self) -> str | None:
-        """Resolved manufacturer DeviceInfo already carries, or None if omitted.
-
-        No extra DLMS read: this is the same value build_device_info() publishes.
-        """
+        """Manufacturer as shown in DeviceInfo, or None."""
         return self.build_device_info().get("manufacturer")
 
     @property
     def model_name(self) -> str | None:
-        """Resolved model DeviceInfo already carries, or None if omitted.
-
-        No extra DLMS read. This is the catalog name (for example GAMA 300),
-        not the raw model id register.
-        """
+        """Model name as shown in DeviceInfo, or None."""
         return self.build_device_info().get("model")
 
     @property
     def hub_id(self) -> str:
-        """ID for hub."""
         return self.identity_key
 
     @property
@@ -165,7 +136,7 @@ class Hub:
 
     @property
     def closed(self) -> bool:
-        """Whether close() has permanently retired this hub's session."""
+        """True after close()."""
         return self.meter_client._closed
 
     def connect(self) -> None:
@@ -175,7 +146,7 @@ class Hub:
         self.meter_client.disconnect()
 
     def close(self) -> None:
-        """Permanently retire this hub's session; see MeterClient.close()."""
+        """Close the session for good; see MeterClient.close()."""
         self.meter_client.close()
 
     def reconnect(self) -> None:
@@ -194,41 +165,25 @@ class Hub:
         return self.meter_client.read_all_config()
 
     def reconfigure_probe(
-        self, host: str, port: int, expected_serial: int | None = None
+        self, candidate: ConnectionSettings, expected_serial: int | None = None
     ) -> object:
-        """Validate a candidate host/port for reconfigure without a second live connection.
+        """Probe a new connection for reconfigure and return its meter serial.
 
-        A coordinator poll landing mid-probe would otherwise reconnect this hub's
-        own session the moment it is closed (read_item() auto-reconnects), which
-        could open a second TCP connection to a gateway that only accepts one
-        client. Holding the session lock for the whole probe blocks that: any
-        concurrent read/reconnect call waits for the same lock and only proceeds
-        once this method has restored (or given up on) the old session.
+        The session lock is held throughout, so a poll cannot reconnect the old
+        session while the gateway or port may accept only one client.
 
-        The old session is always reconnected before this returns or raises,
-        on every outcome -- not just on failure. This is deliberate: the flow
-        awaiting this call may give up on a timeout while this (blocking,
-        uncancellable) call keeps running on its executor thread, so whether
-        the flow is still there to act on a successful outcome cannot be
-        relied on. A probe is read-only validation only; it never switches
-        this hub onto the candidate itself -- an actual switch only happens
-        once the caller persists the new host/port and the entry reloads.
-        Making every outcome self-restoring keeps the running session correct
-        regardless of what the caller does with the result afterwards.
+        The old session is restored before returning, on success too: the caller
+        may have timed out, and switching happens only when the entry reloads.
 
-        If expected_serial is given and the candidate's own serial OBIS can be
-        read, a mismatch raises ReconfigureWrongMeterError instead of
-        returning, after the old session has already been restored.
-
-        Returns the serial OBIS value read from the candidate, or None if the
-        association came up but that attribute could not be read.
+        Returns None if the serial cannot be read, and raises
+        ReconfigureWrongMeterError if it differs from expected_serial.
         """
         client = self.meter_client
         with client._lock:
             was_connected = client.is_connected()
             client.disconnect()
 
-            probe_client = MeterClient(host, port, self._serial)
+            probe_client = MeterClient(candidate, self._serial)
             connect_error: Exception | None = None
             serial_value: object = None
             try:
@@ -276,12 +231,9 @@ class Hub:
         return serial_value
 
     def read_serial_after_connect(self) -> object:
-        """Connect (if needed) and return the serial OBIS value, or None if unreadable.
+        """Connect and return the meter serial, or None if it cannot be read.
 
-        For a fresh probe hub with no concurrent session to protect (the
-        entry is not currently loaded, e.g. it is in setup_retry). Callers
-        must still call disconnect() themselves; unlike reconfigure_probe()
-        there is no running session here for this method to manage.
+        For a temporary hub. The caller must call disconnect().
         """
         self.meter_client.connect()
         self.last_probe_capabilities = self.discover_capabilities()
@@ -295,17 +247,15 @@ class DLMSMeter:
     """A single meter exposed by the hub (device for HA)."""
 
     def __init__(self, dlmsmeterid: str, name: str, hub: Hub) -> None:
-        """Init dlmsmeter. Does not open a connection."""
         self._id = dlmsmeterid
         self.hub = hub
         self.name = name
-        # Populated later when a connected session can read them.
+        # Filled in once a session can read them.
         self.model = None
         self.firmware_version = None
 
     @property
     def dlmsmeter_id(self) -> str:
-        """Return ID for dlmsmeter."""
         return self._id
 
     def get_available_params(self):

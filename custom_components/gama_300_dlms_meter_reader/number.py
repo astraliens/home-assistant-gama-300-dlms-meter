@@ -1,9 +1,6 @@
-"""Configuration NumberEntities for the 11 threshold/hysteresis settings.
+"""Number entities for the threshold and hysteresis settings.
 
-Offline-capable and read-only towards the meter: native_value reads the
-already-validated ResolvedThresholds from the shared runtime; setting a new
-value only ever writes entry.options through async_update_entry(). No entity
-here ever opens a DLMS session or blocks on coordinator state.
+They only change entry.options and never talk to the meter.
 """
 from __future__ import annotations
 
@@ -20,7 +17,6 @@ _LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass, config_entry, async_add_entities):
-    """Add the 11 Configuration number entities for passed config_entry."""
     runtime = config_entry.runtime_data
     entities = [
         GamaConfigNumber(config_entry, runtime, spec) for spec in NUMBER_SETTINGS
@@ -29,7 +25,7 @@ async def async_setup_entry(hass, config_entry, async_add_entities):
 
 
 class GamaConfigNumber(NumberEntity):
-    """One threshold/hysteresis setting, shown under the device's Configuration block."""
+    """One threshold or hysteresis setting."""
 
     _attr_entity_category = EntityCategory.CONFIG
     _attr_has_entity_name = True
@@ -55,8 +51,7 @@ class GamaConfigNumber(NumberEntity):
 
     @property
     def available(self) -> bool:
-        # Settings are plain options, not live meter data: always available
-        # for a loaded entry, connection failure included.
+        # Settings are options, so they stay available when the meter is offline.
         return True
 
     @property

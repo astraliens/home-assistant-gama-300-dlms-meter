@@ -1,20 +1,40 @@
 from dataclasses import dataclass
 
-# This is the internal name of the integration, it should also match the directory
-# name for the integration.
+# The integration domain; must match the directory name.
 DOMAIN = "gama_300_dlms_meter_reader"
 
-# entry.data key: host as it was before the first reconfigure that changed it.
-# Device name, entity IP-suffix and entry title keep using this so reconfigure
-# never renames anything a user already sees.
+# Device name label kept by reconfigure so that nothing gets renamed:
+# the first host, or the meter serial for a former serial entry.
 CONF_DISPLAY_HOST = "display_host"
 
-# entry.options keys for the two coordinators (see config_flow.OptionsFlowHandler).
+# Connection keys in entry.data. An entry without CONF_TRANSPORT is a TCP one.
+# "serial" is the meter serial number and is unrelated to CONF_SERIAL_PORT.
+CONF_TRANSPORT = "transport"
+TRANSPORT_TCP = "tcp"
+TRANSPORT_SERIAL = "serial"
+CONF_HOST = "host"
+CONF_PORT = "port"
+CONF_SERIAL_PORT = "serial_port"
+CONF_BAUD_RATE = "baud_rate"
+CONF_DATA_BITS = "data_bits"
+CONF_PARITY = "parity"
+CONF_STOP_BITS = "stop_bits"
+
+# Slower lines cannot finish a poll within the coordinators' timeouts.
+SERIAL_BAUD_RATES = (1800, 2400, 4800, 9600, 19200)
+SERIAL_DATA_BITS = (7, 8)
+SERIAL_PARITIES = ("none", "even", "odd")
+SERIAL_STOP_BITS = (1, 2)
+DEFAULT_BAUD_RATE = 9600
+DEFAULT_DATA_BITS = 8
+DEFAULT_PARITY = "none"
+DEFAULT_STOP_BITS = 1
+
+# entry.options keys for the poll intervals.
 OPT_SCAN_INTERVAL = "scan_interval"
 OPT_DIAG_SCAN_INTERVAL = "diag_scan_interval"
 
-# Matches the hardcoded behavior this replaces; changing the default changes
-# every existing install that never opened Options.
+# Changing this default affects every install that never opened the options.
 DEFAULT_SCAN_INTERVAL = 3
 MIN_SCAN_INTERVAL = 3
 MAX_SCAN_INTERVAL = 3600
@@ -25,7 +45,7 @@ MAX_DIAG_SCAN_INTERVAL = 86400
 
 
 def build_unique_id(serial, meter_param: str) -> str:
-    """Entity unique_id. Tied to the meter, not its address, so it survives host/port changes."""
+    """Entity unique_id, tied to the meter so it survives address changes."""
     return f"dlms_meter_{serial}_{meter_param}"
 
 
@@ -35,17 +55,16 @@ def build_device_identifier(serial) -> tuple[str, str]:
 
 
 def build_meter_unique_id(serial) -> str:
-    """Stable config-entry unique_id: the meter identity, independent of host/port."""
+    """Config entry unique_id, independent of the address."""
     return f"meter:{serial}"
 
 
 def build_entry_unique_id(host: str, port: int, serial) -> str:
-    """Pre-1.3 endpoint-based unique_id. Superseded by build_meter_unique_id; kept
-    only for the 1.1 -> 1.2 legacy migration step and its dedupe checks."""
+    """Old address-based unique_id, still needed by the migration."""
     return f"{host}:{port}:{serial}"
 
 
-# --- OBIS codes used to derive/discover binary_sensor + aggregate sensor sources ---
+# OBIS codes behind the problem and voltage sensors
 OBIS_FREQUENCY = "1.0.14.7.0.255"
 OBIS_VOLTAGE_L1 = "1.0.32.7.0.255"
 OBIS_VOLTAGE_L2 = "1.0.52.7.0.255"
@@ -58,16 +77,14 @@ OBIS_POWER_TOTAL = "1.0.16.7.0.255"
 VOLTAGE_OBIS_ORDER = (OBIS_VOLTAGE_L1, OBIS_VOLTAGE_L2, OBIS_VOLTAGE_L3)
 ACTIVE_POWER_OBIS_ORDER = (OBIS_POWER_TOTAL, OBIS_POWER_L1, OBIS_POWER_L2, OBIS_POWER_L3)
 
-# Every OBIS a legacy-entry capability backfill is allowed to infer from this
-# entry's own existing sensor entities (see __init__._infer_capabilities_from_registry).
+# OBIS codes that can be inferred from an old entry's sensor entities.
 CAPABILITY_TRACKED_OBIS = frozenset({OBIS_FREQUENCY, *VOLTAGE_OBIS_ORDER, *ACTIVE_POWER_OBIS_ORDER})
 
-# entry.data key: immutable hardware capability snapshot discovered at install/
-# reconfigure time (see ai_info task spec); never user-editable, never thresholds.
+# entry.data key for the meter capabilities found at setup or reconfigure.
 CONF_CAPABILITIES = "capabilities"
 CAPABILITY_SNAPSHOT_SCHEMA_VERSION = 1
 
-# --- The 11 threshold/hysteresis entry.options keys (Configuration NumberEntities) ---
+# Threshold and hysteresis keys in entry.options
 OPT_FREQUENCY_MIN_HZ = "frequency_min_hz"
 OPT_FREQUENCY_MAX_HZ = "frequency_max_hz"
 OPT_VOLTAGE_MIN_V = "voltage_min_v"
@@ -97,7 +114,7 @@ THRESHOLD_DEFAULTS: dict[str, float] = {
 
 @dataclass(frozen=True)
 class NumberSetting:
-    """Native range for one Configuration NumberEntity; key doubles as its translation_key."""
+    """Range of one number entity; key is also its translation_key."""
 
     key: str
     min_value: float
@@ -107,10 +124,8 @@ class NumberSetting:
     icon: str
 
 
-# Upper power bounds are deliberately very wide: NumberEntity needs a finite
-# native range, but the real limit is the cross-field validator in thresholds.py,
-# not this selector -- transformer/installation sizing varies too much for a
-# fixed narrow cap to make sense here.
+# Power limits are very wide because installations differ a lot.
+# thresholds.py checks the values against each other.
 NUMBER_SETTINGS: tuple[NumberSetting, ...] = (
     NumberSetting(OPT_FREQUENCY_MIN_HZ, 0.01, 100.0, 0.01, "Hz", "mdi:arrow-collapse-down"),
     NumberSetting(OPT_FREQUENCY_MAX_HZ, 0.01, 100.0, 0.01, "Hz", "mdi:arrow-collapse-up"),

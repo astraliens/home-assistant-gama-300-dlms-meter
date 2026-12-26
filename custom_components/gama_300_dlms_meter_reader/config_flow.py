@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import asyncio
+import errno
 import logging
+from collections.abc import Callable
+from functools import partial
 from typing import Any
 
 import voluptuous as vol
@@ -9,11 +12,35 @@ import voluptuous as vol
 from homeassistant import config_entries, exceptions
 from homeassistant.config_entries import ConfigEntryState
 from homeassistant.core import HomeAssistant, callback
+from homeassistant.helpers.selector import (
+    SelectSelector,
+    SelectSelectorConfig,
+    SelectSelectorMode,
+)
 
 from .capabilities import discover_capabilities
+from .connection import (
+    CONNECTION_KEYS,
+    ConnectionSettings,
+    InvalidConnectionSettings,
+    display_base,
+    parse_connection,
+)
 from .const import (
+    CONF_BAUD_RATE,
     CONF_CAPABILITIES,
+    CONF_DATA_BITS,
     CONF_DISPLAY_HOST,
+    CONF_HOST,
+    CONF_PARITY,
+    CONF_PORT,
+    CONF_SERIAL_PORT,
+    CONF_STOP_BITS,
+    CONF_TRANSPORT,
+    DEFAULT_BAUD_RATE,
+    DEFAULT_DATA_BITS,
+    DEFAULT_PARITY,
+    DEFAULT_STOP_BITS,
     DEFAULT_DIAG_SCAN_INTERVAL,
     DEFAULT_SCAN_INTERVAL,
     DOMAIN,
@@ -23,21 +50,60 @@ from .const import (
     MIN_SCAN_INTERVAL,
     OPT_DIAG_SCAN_INTERVAL,
     OPT_SCAN_INTERVAL,
+    SERIAL_BAUD_RATES,
+    SERIAL_DATA_BITS,
+    SERIAL_PARITIES,
+    SERIAL_STOP_BITS,
     THRESHOLD_DEFAULTS,
+    TRANSPORT_SERIAL,
+    TRANSPORT_TCP,
     build_meter_unique_id,
 )
 from .hub import Hub, ReconfigureWrongMeterError
+from .serial_lease import SerialPortInUse, async_get_leases, serial_port_keys
 
 _LOGGER = logging.getLogger(__name__)
 
-# Bounds how long the reconfigure flow waits for the probe; the underlying
-# blocking connect attempt is not itself cancellable, see hub.reconfigure_probe.
+# How long reconfigure waits for a probe. The blocking connect keeps running
+# after that, see Hub.reconfigure_probe.
 _PROBE_TIMEOUT = 15
+# Serial is slower: the probe waits for the running poll, and a silent meter
+# costs 3 x 5 s per frame.
+_SERIAL_PROBE_TIMEOUT = 60
 
-# States where HA itself is in the middle of a setup/unload transition for
-# this entry. Nothing about them tells us whether a connection attempt is
-# in flight, and there is no safe moment to start our own -- ask the user to
-# retry once the entry settles into a steady state instead of guessing.
+
+def _probe_timeout(connection: ConnectionSettings) -> float:
+    if connection.transport == TRANSPORT_SERIAL:
+        return _SERIAL_PROBE_TIMEOUT
+    return _PROBE_TIMEOUT
+
+
+_SERIAL_ERRNO_ERRORS = {
+    errno.ENOENT: "serial_port_not_found",
+    errno.ENODEV: "serial_port_not_found",
+    errno.ENXIO: "serial_port_not_found",
+    errno.EACCES: "serial_port_permission_denied",
+    errno.EPERM: "serial_port_permission_denied",
+    errno.EBUSY: "serial_port_in_use",
+    errno.ENOTTY: "not_a_serial_port",
+}
+
+
+def _serial_error(err: BaseException | None) -> str:
+    """Error key for a failed serial probe, from the exception chain."""
+    seen: set[int] = set()
+    while err is not None and id(err) not in seen:
+        seen.add(id(err))
+        if isinstance(err, SerialPortInUse):
+            return "serial_port_in_use"
+        if isinstance(err, ImportError):
+            return "serialx_missing"
+        if isinstance(err, OSError) and err.errno in _SERIAL_ERRNO_ERRORS:
+            return _SERIAL_ERRNO_ERRORS[err.errno]
+        err = err.__cause__ or err.__context__
+    return "cannot_connect"
+
+# HA is setting up or unloading the entry, so a connection may already be open.
 _TRANSITIONAL_STATES = {
     ConfigEntryState.SETUP_IN_PROGRESS,
     ConfigEntryState.UNLOAD_IN_PROGRESS,
@@ -47,11 +113,7 @@ _TRANSITIONAL_STATES = {
 
 
 def _connection_fields(defaults: dict[str, Any] | None = None) -> dict:
-    """Host/port fields shared by the user and reconfigure steps.
-
-    Split out so a future transport-choice step (TCP vs serial) can add a
-    different field set here without rewriting the surrounding step.
-    """
+    """Host and port fields shared by the user and reconfigure steps."""
     defaults = defaults or {}
     host_key = (
         vol.Required("host", default=defaults["host"])
@@ -76,12 +138,140 @@ DATA_SCHEMA = vol.Schema({
 })
 
 
-def _duplicate_meter_serial_exists(hass: HomeAssistant, serial, *, skip_entry_id: str | None = None) -> bool:
-    """True if some entry -- migrated or legacy -- already targets this meter.
+def _select(options, translation_key: str | None = None) -> SelectSelector:
+    config = SelectSelectorConfig(
+        options=[str(option) for option in options], mode=SelectSelectorMode.DROPDOWN
+    )
+    if translation_key:
+        config["translation_key"] = translation_key
+    return SelectSelector(config)
 
-    Checked against entry.data directly (not unique_id) so a not-yet-migrated
-    legacy entry cannot be double-added before the config-entry migration runs.
+
+def _serial_fields(values: dict[str, Any]) -> dict:
+    """Serial line fields, prefilled from stored or typed values."""
+    path = values.get(CONF_SERIAL_PORT)
+    path_key = (
+        vol.Required(CONF_SERIAL_PORT)
+        if path is None
+        else vol.Required(CONF_SERIAL_PORT, default=path)
+    )
+    fields: dict = {path_key: str}
+    for key, default, options, translation_key in (
+        (CONF_BAUD_RATE, DEFAULT_BAUD_RATE, SERIAL_BAUD_RATES, None),
+        (CONF_DATA_BITS, DEFAULT_DATA_BITS, SERIAL_DATA_BITS, None),
+        (CONF_PARITY, DEFAULT_PARITY, SERIAL_PARITIES, "parity"),
+        (CONF_STOP_BITS, DEFAULT_STOP_BITS, SERIAL_STOP_BITS, None),
+    ):
+        fields[vol.Required(key, default=str(values.get(key, default)))] = _select(
+            options, translation_key
+        )
+    return fields
+
+
+def _serial_schema(user_input: dict[str, Any] | None) -> vol.Schema:
+    """Schema of the serial step of the user flow."""
+    values = user_input or {}
+    fields = _serial_fields(values)
+    meter_key = (
+        vol.Required("serial", default=values["serial"])
+        if "serial" in values
+        else vol.Required("serial")
+    )
+    entity_key = vol.Required("entity_type", default=values.get("entity_type", "Default"))
+    # No "IP" suffix: there is no address to take it from.
+    return vol.Schema({**fields, meter_key: int, entity_key: vol.In(["Default", "Serial"])})
+
+
+def _serial_settings(user_input: dict[str, Any]) -> ConnectionSettings:
+    """Settings from the form; selectors return the numbers as strings."""
+    return parse_connection(
+        {
+            CONF_TRANSPORT: TRANSPORT_SERIAL,
+            CONF_SERIAL_PORT: user_input[CONF_SERIAL_PORT],
+            CONF_BAUD_RATE: int(user_input[CONF_BAUD_RATE]),
+            CONF_DATA_BITS: int(user_input[CONF_DATA_BITS]),
+            CONF_PARITY: user_input[CONF_PARITY],
+            CONF_STOP_BITS: int(user_input[CONF_STOP_BITS]),
+        }
+    )
+
+
+def _settings_error(err: InvalidConnectionSettings) -> str:
+    if err.reason == "url_not_supported":
+        return "serial_port_url_not_supported"
+    return "serial_port_invalid"
+
+
+class _PortClaim:
+    """A port leased for one probe.
+
+    The executor job cannot be interrupted, so the lease is released when it ends.
     """
+
+    def __init__(self, release: Callable[[], None]) -> None:
+        self._release = release
+        self._job: asyncio.Future | None = None
+
+    def start(self, hass: HomeAssistant, job: Callable[[], Any]) -> asyncio.Future:
+        self._job = hass.async_add_executor_job(job)
+        self._job.add_done_callback(self._finished)
+        return self._job
+
+    def _finished(self, job: asyncio.Future) -> None:
+        self._release()
+        if not job.cancelled():
+            job.exception()  # nobody may be left to retrieve it
+
+    def drop(self) -> None:
+        """Release now, unless a job still holds the port."""
+        if self._job is None or self._job.done():
+            self._release()
+
+
+async def _claim_port(
+    hass: HomeAssistant,
+    owner: str,
+    connection: ConnectionSettings,
+    *,
+    skip_entry_id: str | None = None,
+) -> _PortClaim:
+    """Lease the port to owner, unless another entry or flow uses it."""
+    others = [
+        entry.data[CONF_SERIAL_PORT]
+        for entry in hass.config_entries.async_entries(DOMAIN)
+        if entry.entry_id != skip_entry_id
+        and entry.data.get(CONF_TRANSPORT) == TRANSPORT_SERIAL
+        and isinstance(entry.data.get(CONF_SERIAL_PORT), str)
+    ]
+
+    def _resolve() -> tuple[frozenset[str], set[str]]:
+        taken: set[str] = set()
+        for path in others:
+            taken |= serial_port_keys(path)
+        return serial_port_keys(connection.serial_port), taken
+
+    keys, taken = await hass.async_add_executor_job(_resolve)
+    if not keys.isdisjoint(taken):
+        raise SerialPortInUse("another entry")
+    return _PortClaim(async_get_leases(hass).acquire(owner, keys))
+
+
+def _probe_new_serial(probe_hub: Hub) -> bool:
+    try:
+        return probe_hub.test_connection()
+    finally:
+        probe_hub.disconnect()
+
+
+def _probe_serial_meter(probe_hub: Hub) -> Any:
+    try:
+        return probe_hub.read_serial_after_connect()
+    finally:
+        probe_hub.disconnect()
+
+
+def _duplicate_meter_serial_exists(hass: HomeAssistant, serial, *, skip_entry_id: str | None = None) -> bool:
+    """True if any entry, migrated or not, already uses this meter serial."""
     for entry in hass.config_entries.async_entries(DOMAIN):
         if entry.entry_id == skip_entry_id:
             continue
@@ -95,7 +285,7 @@ async def validate_input(hass: HomeAssistant, data: dict) -> dict[str, Any]:
     if len(data["host"]) < 3:
         raise InvalidHost
 
-    probe_hub = Hub(hass, data["host"], data["port"], data["serial"], data["entity_type"])
+    probe_hub = Hub(hass, parse_connection(data), data["serial"], data["entity_type"])
     try:
         connected = await hass.async_add_executor_job(probe_hub.test_connection)
     except Exception as err:
@@ -113,21 +303,25 @@ async def validate_input(hass: HomeAssistant, data: dict) -> dict[str, Any]:
 
 
 async def _probe_reconfigure_candidate(
-    hass: HomeAssistant, meter_hub: Hub, host: str, port: int, expected_serial
+    hass: HomeAssistant,
+    meter_hub: Hub,
+    candidate: ConnectionSettings,
+    expected_serial,
+    claim: _PortClaim | None = None,
 ) -> Any:
-    """Run the reversible Hub-level probe with a bound on how long the flow waits.
+    """Probe the candidate through the loaded hub, with a time limit.
 
-    A timeout here only stops the flow from waiting; hub.reconfigure_probe
-    always restores the running session on its own executor thread before it
-    returns, whatever the outcome, so an abandoned wait never leaves the
-    entry without a session. Returns the candidate's capability snapshot (or
-    None) derived from that same probe connection.
+    A timeout only stops the wait; the hub still restores its old session.
+    Returns the candidate's capabilities or None.
     """
+    job = partial(meter_hub.reconfigure_probe, candidate, expected_serial)
     try:
-        async with asyncio.timeout(_PROBE_TIMEOUT):
-            await hass.async_add_executor_job(
-                meter_hub.reconfigure_probe, host, port, expected_serial
-            )
+        async with asyncio.timeout(_probe_timeout(candidate)):
+            if claim is None:
+                await hass.async_add_executor_job(job)
+            else:
+                # Keep the timeout from cancelling the job, or the port would be freed early.
+                await asyncio.shield(claim.start(hass, job))
     except ReconfigureWrongMeterError as err:
         raise WrongMeter from err
     except Exception as err:  # pylint: disable=broad-except
@@ -136,26 +330,35 @@ async def _probe_reconfigure_candidate(
 
 
 async def _probe_reconfigure_candidate_unloaded(
-    hass: HomeAssistant, host: str, port: int, serial, entity_type: str
+    hass: HomeAssistant,
+    candidate: ConnectionSettings,
+    serial,
+    entity_type: str,
+    claim: _PortClaim | None = None,
 ) -> Any:
-    """Validate a candidate when nothing is running or scheduled for this entry.
+    """Probe the candidate with a temporary hub when the entry has no live session.
 
-    Used for a plain not_loaded/setup_error entry, and for setup_retry after
-    the caller has already stopped the pending retry (see async_step_reconfigure).
-    Either way there is no live session to protect and no lock dance is
-    needed: connect a temporary hub, read what we can, then always disconnect it.
-    Returns the candidate's capability snapshot (or None).
+    Returns the candidate's capabilities or None.
     """
-    probe_hub = Hub(hass, host, port, serial, entity_type)
+    probe_hub = Hub(hass, candidate, serial, entity_type)
+    job = None
     try:
-        async with asyncio.timeout(_PROBE_TIMEOUT):
-            serial_value = await hass.async_add_executor_job(
-                probe_hub.read_serial_after_connect
-            )
+        async with asyncio.timeout(_probe_timeout(candidate)):
+            if claim is None:
+                serial_value = await hass.async_add_executor_job(
+                    probe_hub.read_serial_after_connect
+                )
+            else:
+                job = claim.start(hass, partial(_probe_serial_meter, probe_hub))
+                serial_value = await asyncio.shield(job)
     except Exception as err:  # pylint: disable=broad-except
         raise CannotConnect from err
     finally:
-        await hass.async_add_executor_job(probe_hub.disconnect)
+        if claim is None:
+            await hass.async_add_executor_job(probe_hub.disconnect)
+        elif job is not None:
+            # The port must be closed before the old retry is resumed.
+            await asyncio.wait([job])
 
     if serial_value is not None and str(serial_value) != str(serial):
         raise WrongMeter
@@ -167,16 +370,19 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
     VERSION = 1
     MINOR_VERSION = 3
-    CONNECTION_CLASS = config_entries.CONN_CLASS_LOCAL_POLL
 
     async def async_step_user(self, user_input=None):
-        """Handle the initial step."""
+        """Choose how the meter is connected."""
+        return self.async_show_menu(
+            step_id="user", menu_options=["user_tcp", "user_serial"]
+        )
+
+    async def async_step_user_tcp(self, user_input=None):
+        """Add a meter behind a TCP gateway."""
         errors = {}
         if user_input is not None:
-            # Checked before validate_input opens any connection: probing here
-            # first would open a second TCP connection to a gateway an existing
-            # entry already holds a session on, before we even know this is a
-            # duplicate.
+            # Check for duplicates first: probing would open a second connection to a
+            # gateway that another entry may already use.
             if _duplicate_meter_serial_exists(self.hass, user_input["serial"]):
                 return self.async_abort(reason="already_configured")
 
@@ -193,189 +399,305 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 _LOGGER.exception("Unexpected exception")
                 errors["base"] = "unknown"
             else:
-                entry_data = {
-                    **user_input,
-                    CONF_CAPABILITIES: info.get("capabilities") or discover_capabilities(()),
-                }
-                # No dedicated threshold step: seed every default now so the
-                # device's Configuration numbers show real values immediately.
-                entry_options = {**THRESHOLD_DEFAULTS}
-                return self.async_create_entry(
-                    title=info["title"], data=entry_data, options=entry_options
+                return self._create_meter_entry(
+                    info["title"], user_input, info.get("capabilities")
                 )
 
         return self.async_show_form(
-            step_id="user", data_schema=DATA_SCHEMA, errors=errors
+            step_id="user_tcp", data_schema=DATA_SCHEMA, errors=errors
+        )
+
+    async def async_step_user_serial(self, user_input=None):
+        """Add a meter on a serial port of this machine."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            meter_serial = user_input["serial"]
+            if _duplicate_meter_serial_exists(self.hass, meter_serial):
+                return self.async_abort(reason="already_configured")
+
+            await self.async_set_unique_id(build_meter_unique_id(meter_serial))
+            self._abort_if_unique_id_configured()
+
+            try:
+                connection = _serial_settings(user_input)
+                claim = await _claim_port(self.hass, self.flow_id, connection)
+            except InvalidConnectionSettings as err:
+                errors[CONF_SERIAL_PORT] = _settings_error(err)
+            except SerialPortInUse:
+                errors[CONF_SERIAL_PORT] = "serial_port_in_use"
+            else:
+                try:
+                    probe_hub = Hub(
+                        self.hass, connection, meter_serial, user_input["entity_type"]
+                    )
+                    job = claim.start(self.hass, partial(_probe_new_serial, probe_hub))
+                    connected = await asyncio.shield(job)
+                except Exception as err:  # pylint: disable=broad-except
+                    _LOGGER.debug("Probing the serial port failed", exc_info=True)
+                    errors[CONF_SERIAL_PORT] = _serial_error(err)
+                else:
+                    if connected:
+                        return self._create_meter_entry(
+                            f"DLMS Meter {meter_serial}",
+                            {
+                                **connection.to_entry_data(),
+                                "serial": meter_serial,
+                                "entity_type": user_input["entity_type"],
+                            },
+                            probe_hub.last_probe_capabilities,
+                        )
+                    errors[CONF_SERIAL_PORT] = "cannot_connect"
+                finally:
+                    claim.drop()
+
+        return self.async_show_form(
+            step_id="user_serial",
+            data_schema=_serial_schema(user_input),
+            errors=errors,
+        )
+
+    def _create_meter_entry(self, title: str, data: dict, capabilities: dict | None):
+        # Store all defaults now so the number entities show values right away.
+        return self.async_create_entry(
+            title=title,
+            data={**data, CONF_CAPABILITIES: capabilities or discover_capabilities(())},
+            options={**THRESHOLD_DEFAULTS},
         )
 
     async def async_step_reconfigure(self, user_input=None):
-        """Point an existing entry at a new host/port. Serial and entity_type are fixed."""
-        reconfigure_entry = self._get_reconfigure_entry()
-        serial = reconfigure_entry.data.get("serial")
+        """Choose the new connection. Meter serial and entity_type are fixed."""
+        entry = await self._async_reconfigure_entry()
+        return self.async_show_menu(
+            step_id="reconfigure",
+            menu_options=["reconfigure_tcp", "reconfigure_serial"],
+            description_placeholders={"serial": str(entry.data.get("serial"))},
+        )
 
-        # A legacy or migration-collided entry never reaches the meter:{serial}
-        # key by itself; catch that here instead of silently reconfiguring
-        # something whose identity is not what it should be.
-        await self.async_set_unique_id(build_meter_unique_id(serial))
-        self._abort_if_unique_id_mismatch(reason="duplicate_meter_identity")
-
-        old_host = reconfigure_entry.data["host"]
-        old_port = reconfigure_entry.data["port"]
+    async def async_step_reconfigure_tcp(self, user_input=None):
+        """Point an existing entry at a TCP gateway."""
+        entry = await self._async_reconfigure_entry()
         errors: dict[str, str] = {}
 
         if user_input is not None:
-            new_host = user_input["host"]
-            new_port = user_input["port"]
+            candidate = parse_connection(user_input)
+            result = await self._async_reconfigure_to(entry, candidate)
+            if not isinstance(result, str):
+                return result
+            errors["base"] = result
 
-            if new_host == old_host and new_port == old_port:
-                return self._finish_reconfigure(
-                    reconfigure_entry, new_host, new_port, reload_now=False
-                )
-
-            state = reconfigure_entry.state
-            entity_type = reconfigure_entry.data.get("entity_type") or ""
-
-            if state in _TRANSITIONAL_STATES:
-                # HA is itself mid setup/unload right now; a connection
-                # attempt could already be in flight for this entry and there
-                # is no safe way to tell. Wait it out instead of racing it.
-                errors["base"] = "entry_busy"
-            elif state is ConfigEntryState.LOADED:
-                meter_hub = self.hass.data.get(DOMAIN, {}).get(reconfigure_entry.entry_id)
-                try:
-                    if meter_hub is None:
-                        # Should not happen while LOADED; treat defensively
-                        # as any other probe failure rather than crashing.
-                        raise CannotConnect
-                    candidate_capabilities = await _probe_reconfigure_candidate(
-                        self.hass, meter_hub, new_host, new_port, serial
-                    )
-                except WrongMeter:
-                    return self.async_abort(reason="wrong_meter")
-                except CannotConnect:
-                    errors["base"] = "cannot_connect"
-                else:
-                    # The central update listener is the only reload path
-                    # here; calling the reloading helper too would reload
-                    # twice.
-                    return self._finish_reconfigure(
-                        reconfigure_entry, new_host, new_port,
-                        reload_now=False, capabilities=candidate_capabilities,
-                    )
-            elif state is ConfigEntryState.SETUP_RETRY:
-                # HA is actively retrying async_setup_entry against the OLD
-                # endpoint in the background. Stop that first so our probe
-                # of the NEW endpoint cannot run concurrently with it -- both
-                # could be the same single-client gateway under a different
-                # name. This only cancels the pending retry timer; nothing
-                # was ever connected to release.
-                try:
-                    unloaded = await self.hass.config_entries.async_unload(
-                        reconfigure_entry.entry_id
-                    )
-                except Exception:  # pylint: disable=broad-except
-                    _LOGGER.warning(
-                        "Could not stop the pending setup_retry before a "
-                        "reconfigure probe",
-                        exc_info=True,
-                    )
-                    unloaded = False
-
-                if not unloaded:
-                    # A state race (or a refusal we did not expect) -- do not
-                    # probe against a session we cannot be sure is not still
-                    # running. async_unload already left the entry exactly
-                    # where its own outcome dictates; we have not touched
-                    # anything ourselves yet.
-                    errors["base"] = "entry_busy"
-                else:
-                    # From here on, every non-success exit -- a caught probe
-                    # failure, an unexpected exception, or the flow itself
-                    # being cancelled/abandoned -- must best-effort put the
-                    # entry back to retrying the old (unchanged) data instead
-                    # of leaving it stuck not_loaded with nothing scheduled.
-                    must_resume = True
-                    try:
-                        try:
-                            candidate_capabilities = await _probe_reconfigure_candidate_unloaded(
-                                self.hass, new_host, new_port, serial, entity_type
-                            )
-                        except WrongMeter:
-                            return self.async_abort(reason="wrong_meter")
-                        except CannotConnect:
-                            errors["base"] = "cannot_connect"
-                        else:
-                            must_resume = False
-                            return self._finish_reconfigure(
-                                reconfigure_entry, new_host, new_port,
-                                reload_now=True, capabilities=candidate_capabilities,
-                            )
-                    finally:
-                        if must_resume:
-                            try:
-                                self.hass.config_entries.async_schedule_reload(
-                                    reconfigure_entry.entry_id
-                                )
-                            except Exception:  # pylint: disable=broad-except
-                                _LOGGER.warning(
-                                    "Could not reschedule setup after an "
-                                    "interrupted reconfigure probe for a "
-                                    "not_loaded entry",
-                                    exc_info=True,
-                                )
-            else:
-                # NOT_LOADED (including user-disabled) or SETUP_ERROR: no
-                # connection is running or scheduled for this entry, so a
-                # plain probe cannot race anything.
-                try:
-                    candidate_capabilities = await _probe_reconfigure_candidate_unloaded(
-                        self.hass, new_host, new_port, serial, entity_type
-                    )
-                except WrongMeter:
-                    return self.async_abort(reason="wrong_meter")
-                except CannotConnect:
-                    errors["base"] = "cannot_connect"
-                else:
-                    # Nothing set up a listener for this entry yet; trigger
-                    # setup ourselves, unless the user disabled it on purpose.
-                    reload_now = reconfigure_entry.disabled_by is None
-                    return self._finish_reconfigure(
-                        reconfigure_entry, new_host, new_port,
-                        reload_now=reload_now, capabilities=candidate_capabilities,
-                    )
-
-        schema = vol.Schema(_connection_fields({"host": old_host, "port": old_port}))
+        if user_input is not None:
+            defaults = user_input
+        elif entry.data.get(CONF_TRANSPORT, TRANSPORT_TCP) == TRANSPORT_TCP:
+            defaults = {
+                key: entry.data[key]
+                for key in (CONF_HOST, CONF_PORT)
+                if key in entry.data
+            }
+        else:
+            defaults = {}
         return self.async_show_form(
-            step_id="reconfigure",
-            data_schema=schema,
+            step_id="reconfigure_tcp",
+            data_schema=vol.Schema(_connection_fields(defaults)),
             errors=errors,
-            description_placeholders={"serial": str(serial)},
+            description_placeholders={"serial": str(entry.data.get("serial"))},
+        )
+
+    async def async_step_reconfigure_serial(self, user_input=None):
+        """Point an existing entry at a serial port."""
+        entry = await self._async_reconfigure_entry()
+        errors: dict[str, str] = {}
+
+        if user_input is not None:
+            try:
+                candidate = _serial_settings(user_input)
+            except InvalidConnectionSettings as err:
+                errors[CONF_SERIAL_PORT] = _settings_error(err)
+            else:
+                result = await self._async_reconfigure_to(entry, candidate)
+                if not isinstance(result, str):
+                    return result
+                errors["base" if result == "entry_busy" else CONF_SERIAL_PORT] = result
+
+        if user_input is not None:
+            values = user_input
+        elif entry.data.get(CONF_TRANSPORT) == TRANSPORT_SERIAL:
+            values = dict(entry.data)
+        else:
+            values = {}
+        return self.async_show_form(
+            step_id="reconfigure_serial",
+            data_schema=vol.Schema(_serial_fields(values)),
+            errors=errors,
+            description_placeholders={"serial": str(entry.data.get("serial"))},
+        )
+
+    async def _async_reconfigure_entry(self) -> config_entries.ConfigEntry:
+        entry = self._get_reconfigure_entry()
+        # Stop if the entry is not keyed on this meter's serial number.
+        await self.async_set_unique_id(build_meter_unique_id(entry.data.get("serial")))
+        self._abort_if_unique_id_mismatch(reason="duplicate_meter_identity")
+        return entry
+
+    async def _async_reconfigure_to(
+        self, entry: config_entries.ConfigEntry, candidate: ConnectionSettings
+    ):
+        """Probe the candidate and save it. Returns a flow result or an error key."""
+        try:
+            current = parse_connection(entry.data)
+        except InvalidConnectionSettings:
+            current = None
+        if candidate == current:
+            return self.async_update_and_abort(entry)
+
+        if entry.state in _TRANSITIONAL_STATES:
+            # A connection attempt may already be running for this entry.
+            return "entry_busy"
+
+        claim = None
+        if candidate.transport == TRANSPORT_SERIAL:
+            try:
+                claim = await _claim_port(
+                    self.hass, entry.entry_id, candidate, skip_entry_id=entry.entry_id
+                )
+            except SerialPortInUse:
+                return "serial_port_in_use"
+        try:
+            return await self._async_probe_and_store(entry, candidate, claim)
+        finally:
+            if claim is not None:
+                claim.drop()
+
+    async def _async_probe_and_store(
+        self,
+        entry: config_entries.ConfigEntry,
+        candidate: ConnectionSettings,
+        claim: _PortClaim | None,
+    ):
+        """Probe according to the entry state, then save."""
+
+        def _error(err: CannotConnect) -> str:
+            if candidate.transport == TRANSPORT_SERIAL:
+                return _serial_error(err)
+            return "cannot_connect"
+
+        serial = entry.data.get("serial")
+        entity_type = entry.data.get("entity_type") or ""
+        state = entry.state
+
+        if state is ConfigEntryState.LOADED:
+            meter_hub = self.hass.data.get(DOMAIN, {}).get(entry.entry_id)
+            try:
+                if meter_hub is None:
+                    # Should not happen while LOADED.
+                    raise CannotConnect
+                capabilities = await _probe_reconfigure_candidate(
+                    self.hass, meter_hub, candidate, serial, claim
+                )
+            except WrongMeter:
+                return self.async_abort(reason="wrong_meter")
+            except CannotConnect as err:
+                return _error(err)
+            # The update listener reloads the entry.
+            return self._finish_reconfigure(
+                entry, candidate, reload_now=False, capabilities=capabilities
+            )
+
+        if state is ConfigEntryState.SETUP_RETRY:
+            # HA is retrying the old address in the background. Stop that first: both
+            # addresses may lead to the same single-client gateway.
+            try:
+                unloaded = await self.hass.config_entries.async_unload(entry.entry_id)
+            except Exception:  # pylint: disable=broad-except
+                _LOGGER.warning(
+                    "Could not stop the pending setup_retry before a reconfigure probe",
+                    exc_info=True,
+                )
+                unloaded = False
+
+            if not unloaded:
+                # The old retry may still be running, so do not probe.
+                return "entry_busy"
+
+            # From here on, any failure or cancellation must schedule a reload, or the
+            # entry stays unloaded with nothing retrying it.
+            must_resume = True
+            try:
+                try:
+                    capabilities = await _probe_reconfigure_candidate_unloaded(
+                        self.hass, candidate, serial, entity_type, claim
+                    )
+                except WrongMeter:
+                    return self.async_abort(reason="wrong_meter")
+                except CannotConnect as err:
+                    return _error(err)
+                must_resume = False
+                return self._finish_reconfigure(
+                    entry, candidate, reload_now=True, capabilities=capabilities
+                )
+            finally:
+                if must_resume:
+                    try:
+                        self.hass.config_entries.async_schedule_reload(entry.entry_id)
+                    except Exception:  # pylint: disable=broad-except
+                        _LOGGER.warning(
+                            "Could not reschedule setup after an interrupted "
+                            "reconfigure probe for a not_loaded entry",
+                            exc_info=True,
+                        )
+
+        # Nothing is running for this entry, so a plain probe is safe.
+        try:
+            capabilities = await _probe_reconfigure_candidate_unloaded(
+                self.hass, candidate, serial, entity_type, claim
+            )
+        except WrongMeter:
+            return self.async_abort(reason="wrong_meter")
+        except CannotConnect as err:
+            return _error(err)
+        # There is no listener yet, so reload here unless the entry is disabled.
+        return self._finish_reconfigure(
+            entry,
+            candidate,
+            reload_now=entry.disabled_by is None,
+            capabilities=capabilities,
         )
 
     def _finish_reconfigure(
-        self, entry, new_host: str, new_port: int, *, reload_now: bool, capabilities=None
+        self,
+        entry,
+        candidate: ConnectionSettings,
+        *,
+        reload_now: bool,
+        capabilities=None,
     ):
-        """Persist the new endpoint.
+        """Save the new connection.
 
-        Normally the central listener is the only reload path (reload_now is
-        False): calling the reloading helper as well would double-reload.
-        reload_now is only True when nothing set that listener up yet (the
-        entry was not loaded), so this is the one place that must trigger
-        setup itself, and doing so here cannot race a second reload.
-
-        capabilities, when not None, replaces the stored capability snapshot
-        with the one just derived from the successful probe -- internal
-        entry.data otherwise stays untouched (data_updates merges, it never
-        replaces the whole dict).
+        Use reload_now only when the entry has no update listener, or it reloads twice.
         """
-        data_updates: dict[str, Any] = {"host": new_host, "port": new_port}
-        if new_host != entry.data.get("host") and CONF_DISPLAY_HOST not in entry.data:
-            data_updates[CONF_DISPLAY_HOST] = entry.data.get("host")
+        data: dict[str, Any] = {
+            key: value
+            for key, value in entry.data.items()
+            if key not in CONNECTION_KEYS
+        }
+        connection_data = candidate.to_entry_data()
+        if candidate.transport == TRANSPORT_TCP:
+            # TCP entries stay in the shape older versions can load.
+            del connection_data[CONF_TRANSPORT]
+        data.update(connection_data)
+
+        if CONF_DISPLAY_HOST not in entry.data:
+            serial = entry.data.get("serial")
+            try:
+                old_label = display_base(parse_connection(entry.data), serial)
+            except InvalidConnectionSettings:
+                old_label = str(entry.data.get(CONF_HOST) or serial)
+            if old_label != display_base(candidate, serial):
+                data[CONF_DISPLAY_HOST] = old_label
         if capabilities is not None:
-            data_updates[CONF_CAPABILITIES] = capabilities
+            data[CONF_CAPABILITIES] = capabilities
         if reload_now:
-            return self.async_update_reload_and_abort(entry, data_updates=data_updates)
-        return self.async_update_and_abort(entry, data_updates=data_updates)
+            return self.async_update_reload_and_abort(entry, data=data)
+        return self.async_update_and_abort(entry, data=data)
 
     @staticmethod
     @callback
@@ -384,7 +706,7 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
 
 class OptionsFlowHandler(config_entries.OptionsFlow):
-    """Options flow: poll intervals only. Connection fields live in reconfigure."""
+    """Options flow for the poll intervals; the connection is changed by reconfigure."""
 
     async def async_step_init(self, user_input: dict[str, Any] | None = None):
         current = self.config_entry.options
@@ -418,4 +740,4 @@ class InvalidHost(exceptions.HomeAssistantError):
 
 
 class WrongMeter(exceptions.HomeAssistantError):
-    """Error to indicate the candidate endpoint answers as a different meter."""
+    """The new address answers as a different meter."""

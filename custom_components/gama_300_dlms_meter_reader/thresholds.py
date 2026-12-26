@@ -1,11 +1,4 @@
-"""Pure validator and immutable resolved-settings model for the 11 threshold
-and hysteresis entry.options keys shared by Configuration NumberEntities and
-the Diagnostic problem binary_sensors.
-
-No HA/DLMS imports here on purpose: this is used from setup, from
-NumberEntity.async_set_native_value(), and from tests, and must behave
-identically in all three.
-"""
+"""Validation of the threshold and hysteresis options."""
 from __future__ import annotations
 
 import math
@@ -29,9 +22,7 @@ from .const import (
 
 
 class ThresholdValidationError(ValueError):
-    """Pure validation failure. Callers map translation_key/placeholders onto
-    a localized homeassistant.exceptions.ServiceValidationError themselves;
-    this module never imports Home Assistant."""
+    """Invalid settings; the caller turns this into a translated HA error."""
 
     def __init__(self, translation_key: str, placeholders: dict[str, str] | None = None) -> None:
         super().__init__(translation_key)
@@ -41,7 +32,7 @@ class ThresholdValidationError(ValueError):
 
 @dataclass(frozen=True)
 class ResolvedThresholds:
-    """One immutable, fully validated snapshot of all 11 settings."""
+    """A validated set of all settings."""
 
     frequency_min_hz: float
     frequency_max_hz: float
@@ -66,9 +57,7 @@ def _to_finite_float(value: Any, key: str) -> float:
 
 
 def validate_thresholds(candidate: Mapping[str, Any]) -> ResolvedThresholds:
-    """Validate and coerce the full 11-key set. Always resolves the complete
-    set (missing keys fall back to defaults) -- callers must pass a merged
-    copy of entry.options, never a partial update."""
+    """Validate the full set of options; missing keys use the defaults."""
     values: dict[str, float] = {
         key: _to_finite_float(candidate.get(key, default), key)
         for key, default in THRESHOLD_DEFAULTS.items()
@@ -109,7 +98,7 @@ def validate_thresholds(candidate: Mapping[str, Any]) -> ResolvedThresholds:
 def merge_and_validate(
     options: Mapping[str, Any], updates: Mapping[str, Any]
 ) -> tuple[dict[str, Any], ResolvedThresholds]:
-    """Copy options, apply updates, validate the whole set. Never mutates options."""
+    """Apply updates to a copy of options and validate it."""
     merged = dict(options)
     merged.update(updates)
     resolved = validate_thresholds(merged)

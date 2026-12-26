@@ -161,7 +161,6 @@ class _GXSynchronousMediaBase:
             nMinSize = nSize
 
         waitTime = args.waitTime
-        self.exception = None
         if waitTime <= 0:
             waitTime = -1
         if args.eop:
@@ -187,14 +186,19 @@ class _GXSynchronousMediaBase:
 
             # Do not wait if there is data on the buffer...
             if not isReceived:
-                if waitTime == - 1:
-                    isReceived = self.__receivedEvent.wait()
-                elif waitTime != 0:
-                    isReceived = self.__receivedEvent.wait(waitTime / 1000)
-                self.__receivedEvent.clear()
-            if self.exception:
-                #pylint: disable=raising-bad-type
-                raise self.exception
+                if not self.exception:
+                    if waitTime == - 1:
+                        isReceived = self.__receivedEvent.wait()
+                    elif waitTime != 0:
+                        isReceived = self.__receivedEvent.wait(waitTime / 1000)
+                    self.__receivedEvent.clear()
+                if self.exception:
+                    #Data that arrived before the error is still checked.
+                    with self.__sync:
+                        isReceived = not (lastBuffSize == self.__receivedSize or self.__receivedSize < nMinSize)
+                    if not isReceived:
+                        #pylint: disable=raising-bad-type
+                        raise self.exception
             #If timeout occurred.
             if not isReceived:
                 #If we want to read all data.

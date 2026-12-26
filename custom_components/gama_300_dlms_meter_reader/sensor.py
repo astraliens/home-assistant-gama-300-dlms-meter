@@ -12,12 +12,11 @@ from homeassistant.components.sensor import (
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 import homeassistant.util.dt as dt_util
 
-from .const import build_unique_id
-# Re-exported for backward compatibility: these used to live in this module.
+from .const import build_unique_id, TRANSPORT_SERIAL
+# Re-exported so that existing imports from this module keep working.
 from .coordinator import (  # noqa: F401
     DLMSMeterConfigCoordinator,
     DLMSMeterDataCoordinator,
-    _attempt_reconnect,
     _ReconnectThrottle,
 )
 from .model_config import decode_model_config
@@ -28,7 +27,6 @@ _LOGGER = logging.getLogger(__name__)
 
 
 async def async_setup_entry(hass, config_entry, async_add_entities):
-    """Add sensors for passed config_entry in HA."""
     runtime = config_entry.runtime_data
     hub = runtime.hub
     coordinator = runtime.coordinator
@@ -95,7 +93,6 @@ class SensorBase(CoordinatorEntity, SensorEntity):
     """Base entity backed by a DataUpdateCoordinator."""
 
     def __init__(self, coordinator, dlmsmeter_param):
-        """Pass coordinator to CoordinatorEntity."""
         super().__init__(coordinator)
         self.hub=coordinator.hub
         self.dlmsmeter_param = dlmsmeter_param
@@ -116,7 +113,6 @@ class SensorDLMSMeter(SensorBase):
 
     @property
     def device_info(self):
-        """Return information to link this entity with the correct device."""
         return self.hub.build_device_info()
 
     def GtCurrentParamData(self):
@@ -178,7 +174,7 @@ class SensorDLMSMeterTimeDuration(SensorDLMSMeter):
     _attr_device_class = SensorDeviceClass.DURATION
 
 class SensorDLMSMeterDate(SensorDLMSMeter):
-    """Billing-period close timestamp. GXDateTime may import under two paths; duck-type .value."""
+    """Billing period close time. GXDateTime may be imported under two paths, so duck-type .value."""
 
     _attr_device_class = SensorDeviceClass.TIMESTAMP
 
@@ -197,11 +193,9 @@ class SensorDLMSMeterDate(SensorDLMSMeter):
 
 
 class SensorDLMSMeterConnection(SensorEntity):
-    """Diagnostic: current connection endpoint. A config value, not a live metric.
+    """The configured connection endpoint.
 
-    Not a CoordinatorEntity on purpose: it must stay available even while
-    every DLMS poll is failing, since it shows where the integration is
-    configured to connect, not whether that connection currently works.
+    Not tied to a coordinator, so it stays available when polls fail.
     """
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -211,6 +205,9 @@ class SensorDLMSMeterConnection(SensorEntity):
     def __init__(self, dlmsmeter):
         self.hub = dlmsmeter.hub
         self._attr_unique_id = build_unique_id(self.hub.identity_key, "connection")
+        connection = getattr(self.hub, "connection", None)
+        if connection is not None and connection.transport == TRANSPORT_SERIAL:
+            self._attr_icon = "mdi:serial-port"
         self._attr_name = "Connection"
         if self.hub.display_suffix:
             self._attr_name = f"{self._attr_name} ({self.hub.display_suffix})"
@@ -225,11 +222,9 @@ class SensorDLMSMeterConnection(SensorEntity):
 
 
 class SensorDLMSMeterManufacturer(SensorEntity):
-    """Diagnostic: resolved manufacturer name. Cached metadata, not a live metric.
+    """Manufacturer as shown in DeviceInfo.
 
-    Not a CoordinatorEntity on purpose: it must stay available even while
-    every DLMS poll is failing. The state is whatever DeviceInfo shows, or
-    None when that name is omitted (Home Assistant then reports unknown).
+    Not tied to a coordinator, so it stays available when polls fail.
     """
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -253,12 +248,9 @@ class SensorDLMSMeterManufacturer(SensorEntity):
 
 
 class SensorDLMSMeterModel(SensorEntity):
-    """Diagnostic: resolved model name, such as GAMA 300. Cached metadata.
+    """Catalog model name, such as GAMA 300; the raw model id is a separate sensor.
 
-    Not a CoordinatorEntity on purpose: it must stay available even while
-    every DLMS poll is failing. The raw model-id register stays a separate
-    sensor (Model ID); this one is the catalog name DeviceInfo already shows,
-    or None when that name is omitted.
+    Not tied to a coordinator, so it stays available when polls fail.
     """
 
     _attr_entity_category = EntityCategory.DIAGNOSTIC
@@ -284,7 +276,7 @@ class SensorDLMSMeterModel(SensorEntity):
 _MODEL_OBIS = "1.0.96.1.1.255"
 _MODEL_CONFIG_OBIS = "1.0.96.1.2.255"
 
-# OBIS -> icon for diagnostic sensors. Keyed by OBIS because the display text can be reworded.
+# Keyed by OBIS because the display text may change.
 _DIAG_ICONS = {
     "1.0.96.1.1.255": "mdi:chip",
     "1.0.96.1.2.255": "mdi:cog",
@@ -314,7 +306,7 @@ class SensorDLMSMeterDiagInfo(SensorDLMSMeterDiag):
     pass
 
 class SensorDLMSMeterModelConfig(SensorDLMSMeterDiagInfo):
-    """Model Config; state stays the raw order code, decoded fields go in attributes."""
+    """Model Config. The state is the order code; decoded fields are attributes."""
 
     @property
     def extra_state_attributes(self):
@@ -328,22 +320,18 @@ class SensorDLMSMeterModelConfig(SensorDLMSMeterDiagInfo):
         return decode_model_config(model, self.native_value)
 
 class SensorDLMSMeterDiagCounter(SensorDLMSMeterDiag, SensorDLMSMeterCounter):
-    # Lifetime event counts; base Counter stays MEASUREMENT for live-cycle entities.
+    # Lifetime event counts.
     _attr_state_class = SensorStateClass.TOTAL_INCREASING
 
 class SensorDLMSMeterDiagTimeDuration(SensorDLMSMeterDiag, SensorDLMSMeterTimeDuration):
-    # Lifetime cumulative seconds; base TimeDuration intentionally has no state class.
+    # Lifetime total in seconds.
     _attr_state_class = SensorStateClass.TOTAL_INCREASING
 
 
 class _VoltageAggregateSensor(CoordinatorEntity, SensorEntity):
-    """Shared base for the two voltage extrema sensors.
+    """Base of the minimum and maximum phase voltage sensors.
 
-    Primary measurement entities (no entity_category), backed by the live
-    coordinator like any other measurement -- unlike the three fail-safe
-    binary sensors, these follow the standard unavailable-on-failed-poll
-    convention. The Voltage problem/Grid outage binary sensors use the same
-    compute_voltage_snapshot() helper so all four never disagree.
+    Unlike the problem sensors, they become unavailable when a poll fails.
     """
 
     _attr_state_class = SensorStateClass.MEASUREMENT

@@ -2,16 +2,23 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from collections.abc import Callable
 from typing import Any
 
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import ConfigEntryNotReady
+from homeassistant.exceptions import ConfigEntryError, ConfigEntryNotReady
 from homeassistant.helpers import device_registry as dr
 from homeassistant.helpers import entity_registry as er
 
 from . import hub
 from .capabilities import discover_capabilities, is_valid_snapshot
+from .connection import (
+    CONNECTION_KEYS,
+    ConnectionSettings,
+    InvalidConnectionSettings,
+    parse_connection,
+)
 from .const import (
     CAPABILITY_TRACKED_OBIS,
     CONF_CAPABILITIES,
@@ -21,6 +28,7 @@ from .const import (
     DOMAIN,
     OPT_DIAG_SCAN_INTERVAL,
     OPT_SCAN_INTERVAL,
+    TRANSPORT_SERIAL,
     build_device_identifier,
     build_entry_unique_id,
     build_meter_unique_id,
@@ -29,6 +37,7 @@ from .const import (
 from .coordinator import DLMSMeterConfigCoordinator, DLMSMeterDataCoordinator, _ReconnectThrottle
 from .device_info import preload_catalog
 from .runtime import GamaRuntimeData
+from .serial_lease import SerialPortInUse, async_get_leases, serial_port_keys
 from .thresholds import ThresholdValidationError, validate_thresholds
 
 PLATFORMS: list[str] = ["sensor", "number", "binary_sensor"]
@@ -37,7 +46,7 @@ _LOGGER = logging.getLogger(__name__)
 
 
 def _migration_data(entry: ConfigEntry) -> tuple[str, int, int, str] | None:
-    """Return validated legacy connection data when it is safe to migrate."""
+    """Return the legacy connection data if it can be migrated, else None."""
     host = entry.data.get("host")
     port = entry.data.get("port")
     serial = entry.data.get("serial")
@@ -75,7 +84,7 @@ def _migration_data(entry: ConfigEntry) -> tuple[str, int, int, str] | None:
 
 
 def _old_identity(entity_type: str, host: str, serial: int) -> str:
-    """Identity value entities/device were keyed on before serial-based identity."""
+    """Identity that entities and the device were keyed on before the serial number."""
     if entity_type == "serial":
         return str(serial)
     return host.lower()
@@ -84,11 +93,9 @@ def _old_identity(entity_type: str, host: str, serial: int) -> str:
 async def _migrate_entities_to_serial(
     hass: HomeAssistant, entry: ConfigEntry, old_identity: str, serial: int
 ) -> None:
-    """Rewrite entity unique_ids to the serial-based scheme, entity_id untouched.
+    """Rewrite entity unique_ids to the serial scheme, keeping each entity_id.
 
-    async_migrate_entries() has no built-in collision handling: an unguarded
-    ValueError from one entity aborts every entity after it, with nothing already
-    applied rolled back. The callback must check and skip, never raise.
+    The callback must skip on a collision: one error would stop the migration halfway.
     """
     ent_reg = er.async_get(hass)
     old_prefix = f"dlms_meter_{old_identity}_"
@@ -115,7 +122,7 @@ async def _migrate_entities_to_serial(
 
 
 def _devices_with_identifier(dev_reg, identifier: tuple[str, str]) -> list:
-    """Return every device owning an identifier across supported HA versions."""
+    """Return every device with this identifier, on old and new HA versions."""
     async_get_devices = getattr(dev_reg, "async_get_devices", None)
     if callable(async_get_devices):
         return list(async_get_devices(identifiers={identifier}))
@@ -124,10 +131,18 @@ def _devices_with_identifier(dev_reg, identifier: tuple[str, str]) -> list:
     return [] if device is None else [device]
 
 
+def _config_entry_ids(device) -> set[str]:
+    """Entries that own a device; newer HA has a single config_entry_id."""
+    entry_id = getattr(device, "config_entry_id", None)
+    if entry_id is not None:
+        return {entry_id}
+    return set(device.config_entries)
+
+
 def _migrate_device_to_serial(
     hass: HomeAssistant, entry: ConfigEntry, old_identity: str, serial: int
 ) -> None:
-    """Point the existing device entry at the new identifier; never create a second device."""
+    """Move the existing device to the serial identifier instead of creating a second one."""
     dev_reg = dr.async_get(hass)
     legacy_identifier = (DOMAIN, old_identity)
     devices = [
@@ -145,12 +160,13 @@ def _migrate_device_to_serial(
         return
 
     device = devices[0]
-    if device.config_entries != {entry.entry_id}:
+    owners = _config_entry_ids(device)
+    if owners != {entry.entry_id}:
         _LOGGER.warning(
             "Skipping device identity migration for %s: device is shared by %d "
             "config entries",
             device.id,
-            len(device.config_entries),
+            len(owners),
         )
         return
 
@@ -183,12 +199,7 @@ def _migrate_device_to_serial(
 def _backfill_entry_unique_id(
     hass: HomeAssistant, entry: ConfigEntry, host: str, port: int, serial: int
 ) -> None:
-    """Set entry.unique_id for entries created before it existed (pre-1.2 scheme).
-
-    Superseded by _migrate_unique_id_to_meter_key() below, which runs right
-    after this in the same migration pass and moves the entry off this
-    endpoint-based value onto the stable meter key.
-    """
+    """Set entry.unique_id on old entries that have none."""
     if entry.unique_id is not None:
         return
 
@@ -205,14 +216,9 @@ def _backfill_entry_unique_id(
 
 
 def _migrate_unique_id_to_meter_key(hass: HomeAssistant, entry: ConfigEntry) -> None:
-    """Point entry.unique_id at the stable meter:{serial} key.
+    """Move entry.unique_id to the meter:{serial} key.
 
-    Idempotent preflight: a no-op if already on the target key. On a genuine
-    collision with another entry, skip and warn without mutating either entry
-    -- the caller still advances minor_version so this entry stays loadable.
-    Not retried automatically on a later start once minor_version has moved
-    past this step; resolving the collision (e.g. removing the duplicate
-    entry) does not by itself re-trigger this backfill.
+    A collision is only logged and is not retried on a later start.
     """
     serial = entry.data.get("serial")
     if isinstance(serial, bool) or not isinstance(serial, int) or serial <= 0:
@@ -240,19 +246,9 @@ def _migrate_unique_id_to_meter_key(hass: HomeAssistant, entry: ConfigEntry) -> 
 
 
 async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Move entity/device/entry identity off the host, onto the meter serial.
+    """Move entity, device and entry identity from the host to the meter serial.
 
-    Runs before platforms are forwarded; HA guarantees that order and will not
-    crash on an unhandled exception here, but that alone does not protect
-    against unique_id collisions -- this function's own checks do.
-    Rolling back to a version without this migration is not supported: the old
-    code recreates entities/device under the pre-migration keys with no history.
-
-    Two chained minor_version steps: 1 -> 2 moves entity/device unique_ids from
-    the pre-serial host-based scheme; 2 -> 3 moves the config entry's own
-    unique_id from the endpoint-based scheme to the stable meter key. Both run
-    in the same call for a fresh legacy entry so a single migration pass lands
-    it on the current scheme.
+    Downgrading is not supported: older versions recreate them without history.
     """
     if entry.version != 1:
         return True
@@ -286,14 +282,9 @@ async def async_migrate_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 def _should_nudge_diag_coordinator(
     *, live_success: bool, diag_success: bool, already_nudged: bool
 ) -> tuple[bool, bool]:
-    """Pure edge-trigger decision for the diagnostic recovery nudge.
+    """Return (request a diagnostic refresh now, new "already nudged" flag).
 
-    Without this latch, a live coordinator succeeding every few seconds
-    while the diagnostic session keeps failing on its own would re-request
-    a diagnostic refresh on every single live success, forcing it to the
-    live cadence instead of leaving it bounded to at most one extra read
-    per outage. Returns (should_nudge_now, next "already_nudged" state);
-    the caller is responsible for actually requesting the refresh.
+    Only one refresh per outage, or the diagnostic poll would follow the live interval.
     """
     if not live_success:
         return False, False
@@ -303,8 +294,7 @@ def _should_nudge_diag_coordinator(
 
 
 def _capability_fingerprint(snapshot: Any) -> tuple | None:
-    """Reload-relevant shape of a capability snapshot; None for anything invalid
-    (a malformed snapshot alone should not by itself trigger a reload loop)."""
+    """Parts of a snapshot that need a reload; None if invalid, to avoid reload loops."""
     if not is_valid_snapshot(snapshot):
         return None
     return (
@@ -315,15 +305,13 @@ def _capability_fingerprint(snapshot: Any) -> tuple | None:
 
 
 def _lifecycle_fingerprint(entry: ConfigEntry) -> tuple:
-    """Values that require a reload when they change.
-
-    Everything else in entry.options (the 11 threshold/hysteresis settings)
-    is deliberately excluded so those updates can be applied live without a
-    reload -- see the threshold-only branch in _make_lifecycle_listener.
-    """
+    """Values that need a reload when they change. Thresholds are applied live."""
+    try:
+        connection = parse_connection(entry.data).fingerprint()
+    except InvalidConnectionSettings:
+        connection = tuple(entry.data.get(key) for key in sorted(CONNECTION_KEYS))
     return (
-        entry.data.get("host"),
-        entry.data.get("port"),
+        connection,
         entry.data.get("serial"),
         entry.data.get(CONF_DISPLAY_HOST),
         _capability_fingerprint(entry.data.get(CONF_CAPABILITIES)),
@@ -333,17 +321,9 @@ def _lifecycle_fingerprint(entry: ConfigEntry) -> tuple:
 
 
 def _make_lifecycle_listener(entry: ConfigEntry, runtime: GamaRuntimeData | None = None):
-    """Build a one-shot update listener that reloads only on a real lifecycle change.
+    """Build an update listener that reloads only when the fingerprint changes.
 
-    The fingerprint is captured now, at setup, and compared against the entry's
-    state whenever HA calls the returned listener later. Registering a fresh
-    listener on every setup (and removing it via entry.async_on_unload) is what
-    keeps this to exactly one listener, and one reload, per relevant change.
-
-    When runtime is given, a change confined to the 11 threshold/hysteresis
-    options is applied live instead: the resolved settings are swapped
-    atomically and every subscribed number/binary_sensor entity is notified,
-    with no reload and no new DLMS poll.
+    With a runtime, threshold changes are applied without a reload.
     """
     initial_fingerprint = _lifecycle_fingerprint(entry)
 
@@ -372,12 +352,7 @@ def _make_lifecycle_listener(entry: ConfigEntry, runtime: GamaRuntimeData | None
 
 
 def _infer_capabilities_from_registry(hass: HomeAssistant, entry: ConfigEntry) -> dict | None:
-    """Legacy-entry capability recovery from this entry's own entity registry.
-
-    Scoped to this config entry's own sensor unique_ids so a never-loaded
-    legacy entry with no evidence at all still falls through to None (and
-    from there to ConfigEntryNotReady) instead of inventing entities.
-    """
+    """Recover capabilities from this entry's sensors, or None if there are none."""
     serial = entry.data.get("serial")
     if isinstance(serial, bool) or not isinstance(serial, int):
         return None
@@ -402,14 +377,7 @@ def _infer_capabilities_from_registry(hass: HomeAssistant, entry: ConfigEntry) -
 async def _resolve_capabilities(
     hass: HomeAssistant, entry: ConfigEntry, meter_hub: hub.Hub, *, connected: bool
 ) -> dict | None:
-    """The capability snapshot to use for this setup, or None if unknown.
-
-    Online: always re-derived from the live association view -- the most
-    trustworthy source, and the only one that can grow/shrink correctly.
-    Offline: trust an already-stored snapshot; otherwise fall back to this
-    entry's own entity registry; otherwise unknown (caller must not invent
-    entities -- see the ConfigEntryNotReady branch in async_setup_entry).
-    """
+    """Capabilities for this setup, or None if nothing is known about the meter."""
     if connected:
         return await hass.async_add_executor_job(meter_hub.discover_capabilities)
 
@@ -428,12 +396,6 @@ async def _resolve_capabilities(
 def _maybe_persist_capability_snapshot(
     hass: HomeAssistant, entry: ConfigEntry, capabilities: dict
 ) -> None:
-    """Only write entry.data when the derived snapshot actually changed.
-
-    Always runs before the update listener is registered (see
-    async_setup_entry), so this can never trigger a reload of the entry
-    currently being set up.
-    """
     if entry.data.get(CONF_CAPABILITIES) == capabilities:
         return
     hass.config_entries.async_update_entry(
@@ -441,49 +403,114 @@ def _maybe_persist_capability_snapshot(
     )
 
 
-async def _cleanup_failed_setup(hass: HomeAssistant, entry: ConfigEntry, meter_hub: hub.Hub) -> None:
-    """Remove the hub from hass.data and permanently retire its session.
+async def _claim_serial_port(
+    hass: HomeAssistant, entry: ConfigEntry, path: str
+) -> Callable[[], None]:
+    """Lease the port before anything opens it; return the release."""
+    keys = await hass.async_add_executor_job(serial_port_keys, path)
+    try:
+        return async_get_leases(hass).acquire(entry.entry_id, keys)
+    except SerialPortInUse as err:
+        owner = hass.config_entries.async_get_entry(err.owner)
+        name = owner.title if owner is not None else "a setup dialog"
+        raise ConfigEntryNotReady(
+            f"Serial port {path} is already used by {name}",
+            translation_domain=DOMAIN,
+            translation_key="serial_port_in_use",
+            translation_placeholders={"path": path, "owner": name},
+        ) from err
 
-    A coordinator that got far enough to be created before a later platform
-    failed still has its shutdown-on-unload hook registered; close() (not
-    plain disconnect()) makes sure that if its poll timer fires before that
-    hook runs, it fails fast instead of reconnecting an instance nothing
-    owns anymore.
+
+async def _close_then_release(
+    hass: HomeAssistant, meter_hub: hub.Hub, release_port: Callable[[], None]
+) -> None:
+    """Close the session, then release the port.
+
+    Release only after close() has finished, even if we get cancelled.
+    """
+    released = False
+
+    def _release(*_) -> None:
+        nonlocal released
+        if not released:
+            released = True
+            release_port()
+
+    closing = hass.async_add_executor_job(meter_hub.close)
+    closing.add_done_callback(_release)
+    try:
+        await asyncio.shield(closing)
+    finally:
+        # close() is done but its done callback may not have run yet.
+        if closing.done():
+            _release()
+
+
+async def _cleanup_failed_setup(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    meter_hub: hub.Hub,
+    release_port: Callable[[], None] | None = None,
+) -> None:
+    """Drop a half set up hub and close its session for good.
+
+    close() keeps a pending coordinator poll from reconnecting it.
     """
     hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
     entry.runtime_data = None
     try:
-        await hass.async_add_executor_job(meter_hub.close)
+        await _close_then_release(hass, meter_hub, release_port or (lambda: None))
     except Exception:
-        _LOGGER.debug("Closing session after failed platform setup also failed", exc_info=True)
+        _LOGGER.debug("Closing session after a failed setup also failed", exc_info=True)
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Connect the meter session (best-effort), then set up platforms.
+    """Connect to the meter and set up the platforms.
 
-    A connect failure does not necessarily abort setup: if this entry's
-    hardware capabilities are already known (a stored snapshot, or -- for a
-    legacy entry -- inferred from its own entity registry), setup continues
-    offline so the three fail-safe problem indicators can come up as
-    available + On instead of the whole device disappearing during an
-    outage. Only a genuinely unknown entry (never loaded, no evidence at
-    all) still raises ConfigEntryNotReady.
+    If the meter is offline but its capabilities are known, set up anyway so the
+    problem sensors can report it.
     """
-    entity_type = entry.data.get("entity_type") or ""
-    display_host = entry.data.get(CONF_DISPLAY_HOST)
+    try:
+        connection = parse_connection(entry.data)
+    except InvalidConnectionSettings as err:
+        raise ConfigEntryError(
+            translation_domain=DOMAIN,
+            translation_key="invalid_connection_settings",
+            translation_placeholders={"field": err.field, "reason": err.reason},
+        ) from err
 
-    meter_hub = hub.Hub(
-        hass,
-        entry.data["host"],
-        entry.data["port"],
-        entry.data["serial"],
-        entity_type,
-        display_host=display_host,
-    )
+    release_port = None
+    if connection.transport == TRANSPORT_SERIAL:
+        release_port = await _claim_serial_port(hass, entry, connection.serial_port)
 
-    # Off the event loop and independent of connect: device_info.py's catalog
-    # lookup would otherwise do this file read lazily, the first time any
-    # entity's device_info property is accessed while forwarding platforms.
+    meter_hub = None
+    try:
+        meter_hub = hub.Hub(
+            hass,
+            connection,
+            entry.data["serial"],
+            entry.data.get("entity_type") or "",
+            display_name=entry.data.get(CONF_DISPLAY_HOST),
+        )
+        await _async_setup_hub(hass, entry, meter_hub, connection)
+    except BaseException:
+        # A session left open would keep the next attempt from connecting.
+        if meter_hub is not None:
+            await _cleanup_failed_setup(hass, entry, meter_hub, release_port)
+        elif release_port is not None:
+            release_port()
+        raise
+    return True
+
+
+async def _async_setup_hub(
+    hass: HomeAssistant,
+    entry: ConfigEntry,
+    meter_hub: hub.Hub,
+    connection: ConnectionSettings,
+) -> None:
+    """Connect, build the runtime and forward the platforms."""
+    # Read the catalog file off the event loop, before device_info needs it.
     await hass.async_add_executor_job(preload_catalog)
 
     connect_error: Exception | None = None
@@ -496,15 +523,11 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
         hass, entry, meter_hub, connected=connect_error is None
     )
     if capabilities is None:
-        try:
-            await hass.async_add_executor_job(meter_hub.close)
-        except Exception:  # pylint: disable=broad-except
-            _LOGGER.debug("Closing session after a failed setup also failed", exc_info=True)
         raise ConfigEntryNotReady(
-            f"Could not connect to meter at {entry.data['host']}"
+            f"Could not connect to meter at {connection.endpoint_label}"
         ) from connect_error
 
-    # Before the update listener exists, so this can never self-trigger a reload.
+    # Saved before the update listener exists, so it cannot trigger a reload.
     _maybe_persist_capability_snapshot(hass, entry, capabilities)
 
     hass.data.setdefault(DOMAIN, {})[entry.entry_id] = meter_hub
@@ -521,15 +544,12 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     )
 
     if connect_error is None:
-        # Online: abort setup like before if even the first real read fails.
+        # Abort setup if even the first read fails.
         await coordinator.async_config_entry_first_refresh()
         await coordinator_diag.async_config_entry_first_refresh()
     else:
-        # Offline-known: record the failed state now (last_update_success
-        # becomes False) without aborting. Both coordinators still get their
-        # next bounded update scheduled once the first entity subscribes --
-        # DataUpdateCoordinator.async_add_listener() schedules a refresh for
-        # the first listener regardless of the outcome of this one.
+        # Offline: record the failure without aborting. Polling starts when the
+        # first entity subscribes.
         await coordinator.async_refresh()
         await coordinator_diag.async_refresh()
 
@@ -555,18 +575,9 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     diag_recovery_state = {"nudged": False}
 
     def _nudge_diag_coordinator_on_recovery() -> None:
-        """Fast-path diagnostic recovery, at most once per outage.
+        """Refresh the diagnostic sensors as soon as live polling recovers.
 
-        The diagnostic sensors would otherwise stay unavailable for up to
-        its own (much longer, default 600s) interval after the meter comes
-        back. Piggyback on the live coordinator's first success after a
-        failure instead of polling faster -- MeterClient serializes actual
-        reads on its own lock, so this can never race a read already in
-        flight on the same session.
-
-        Stands down once this entry starts unloading or the session has
-        been permanently retired, since nothing then owns the read this
-        would schedule.
+        Without this they would stay unavailable for their much longer interval.
         """
         if runtime.shutting_down or meter_hub.closed:
             return
@@ -583,44 +594,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     entry.async_on_unload(coordinator.async_add_listener(_nudge_diag_coordinator_on_recovery))
 
-    try:
-        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
-    except Exception:
-        await _cleanup_failed_setup(hass, entry, meter_hub)
-        raise
-    except asyncio.CancelledError:
-        await _cleanup_failed_setup(hass, entry, meter_hub)
-        raise
+    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
 
     entry.async_on_unload(
         entry.add_update_listener(_make_lifecycle_listener(entry, runtime))
     )
 
-    return True
-
 
 async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
-    """Unload platforms, then permanently retire the meter session.
+    """Unload platforms, then close the meter session for good.
 
-    The coordinators created in this module's async_setup_entry register
-    their own shutdown with entry.async_on_unload, but that fires only after this
-    function returns -- their poll timers are still armed for the whole
-    duration of this call. close() (not plain disconnect()) makes any such
-    poll's next read fail fast instead of silently reconnecting this exact
-    instance to an endpoint this entry no longer owns.
+    Coordinator timers stay armed until this returns, so close() is used to stop
+    a late poll from reconnecting.
     """
-    # getattr, not entry.runtime_data: this can run for an entry whose setup
-    # never got far enough to assign it (e.g. a cleanup path in tests).
+    # Setup may have failed before runtime_data was assigned.
     runtime = getattr(entry, "runtime_data", None)
     if runtime is not None:
-        # Before anything else: stands down the diagnostic recovery nudge
-        # for the whole remainder of teardown, not just after hub.close().
+        # Stops the diagnostic refresh during the whole teardown.
         runtime.shutting_down = True
 
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
+        leases = async_get_leases(hass)
         meter_hub = hass.data.get(DOMAIN, {}).pop(entry.entry_id, None)
-        if meter_hub is not None:
-            await hass.async_add_executor_job(meter_hub.close)
+        if meter_hub is None:
+            leases.release(entry.entry_id)
+        else:
+            await _close_then_release(
+                hass, meter_hub, lambda: leases.release(entry.entry_id)
+            )
 
     return unload_ok

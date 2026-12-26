@@ -1,7 +1,6 @@
-"""Decoder for the GAMA 300 order-code string (e.g. 230.F47.B2.P4.C311.A3.L1).
+"""Decoder for the GAMA 300 order code, for example 230.F47.B2.P4.C311.A3.L1.
 
-Field layout confirmed only for the G3B family (docs_info/G3B_RU_2_4_smart.pdf,
-section 5). Other models are left undecoded rather than guessed.
+The layout is known only for G3B (docs_info/G3B_RU_2_4_smart.pdf, section 5).
 """
 
 _SUPPORTED_MODEL_PREFIX = "G3B"
@@ -78,7 +77,7 @@ def _rating(token):
 
 
 def _energy_functions(digits):
-    # "F47" is digits 4 and 7 read separately, not the single code "F7".
+    # "F47" holds two separate digits, 4 and 7.
     if len(digits) != 2 or not digits.isdigit():
         return {}
     attrs = {}
@@ -122,11 +121,7 @@ _SEGMENT_DECODERS = {
 
 
 def decode_model_config(model, config):
-    """Decode a G3B order-code string into readable fields.
-
-    Never raises. Returns {} for anything it cannot confidently parse: wrong
-    model family, empty/non-string input, or a string with no known segments.
-    """
+    """Decode a G3B order code into readable fields, or {} if it cannot be parsed."""
     if not isinstance(model, str) or not model.startswith(_SUPPORTED_MODEL_PREFIX):
         return {}
     if not isinstance(config, str) or not config:

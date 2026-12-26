@@ -1,10 +1,6 @@
-"""Shared DataUpdateCoordinators: one live, one diagnostic, per config entry.
+"""Coordinators for live and diagnostic data, one of each per config entry.
 
-Created once in __init__.async_setup_entry() and reached by every platform
-through ConfigEntry.runtime_data, so there is exactly one poll loop against
-the meter no matter how many platforms subscribe to it. Moved out of
-sensor.py so binary_sensor.py (and number.py's no-poll entities) can use the
-same live coordinator without a second concurrent Gurux session.
+All platforms share them, so the meter is polled by a single loop.
 """
 from __future__ import annotations
 
@@ -17,20 +13,10 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator, Upda
 
 _LOGGER = logging.getLogger(__name__)
 
-# Bounds a single reconnect attempt, symmetric with the 30s/20s read timeouts
-# below. Without this, a reconnect that never returns (a hung executor job --
-# e.g. tearing down a half-broken transport) would stall this coordinator's
-# refresh, and with it every future poll on the shared session/lock/throttle,
-# indefinitely instead of failing like any other bounded outage.
-_RECONNECT_TIMEOUT = 30
-
-
 class _ReconnectThrottle:
-    """Backoff for reconnect attempts during outages (5s…60s).
+    """Backoff for reconnect attempts during outages, from 5 to 60 seconds.
 
-    Failed polls still raise UpdateFailed immediately; only reconnect is
-    delayed. claim_attempt() is sync so two coordinators cannot both start
-    a reconnect in the same event-loop tick.
+    claim_attempt() is sync, so both coordinators cannot start a reconnect at once.
     """
 
     _INITIAL_COOLDOWN = 5.0
@@ -41,17 +27,21 @@ class _ReconnectThrottle:
         self._cooldown = self._INITIAL_COOLDOWN
         self._in_flight = False
 
+    @property
+    def in_flight(self):
+        """True while a reconnect job is running."""
+        return self._in_flight
+
     def claim_attempt(self):
         """Reserve a reconnect slot, or return False if still cooling down."""
         if self._in_flight or time.monotonic() < self._next_attempt:
             return False
         self._in_flight = True
-        # Placeholder until release(); overwritten on normal completion.
+        # release() sets the final value.
         self._next_attempt = time.monotonic() + self._cooldown
         return True
 
     def release(self, success):
-        """Clear in-flight and update the cooldown from the attempt result."""
         if success:
             self._cooldown = self._INITIAL_COOLDOWN
             self._next_attempt = time.monotonic()
@@ -61,57 +51,49 @@ class _ReconnectThrottle:
         self._in_flight = False
 
     def reset(self):
-        """Reset after a successful poll."""
         self._cooldown = self._INITIAL_COOLDOWN
         self._next_attempt = 0.0
 
 
-async def _attempt_reconnect(hass, hub, throttle):
-    """Executor reconnect; only CancelledError can escape.
+def _start_reconnect(hass, hub, throttle):
+    """Reconnect in the executor without waiting, so the failure is reported at once.
 
-    asyncio.shield() keeps the underlying executor job (and the
-    MeterClient._lock it may be holding) running to completion even if this
-    wait times out or this coroutine itself gets cancelled -- only the wait
-    is cancelled here, not the job. The throttle is released from the job's
-    own done-callback once it actually finishes, not from this function
-    directly: releasing it early, while the job may still be running and
-    holding the lock, would let a later failed poll queue a second
-    reconnect job behind the same lock instead of failing fast as "reconnect
-    already in progress".
+    The throttle is released only when the job ends, so no second job queues up.
     """
     if not throttle.claim_attempt():
         return
 
-    released = False
-
-    def _release(job) -> None:
-        nonlocal released
-        if released:
+    def _done(job) -> None:
+        if job.cancelled():
+            throttle.release(False)
             return
-        released = True
-        throttle.release(not job.cancelled() and job.exception() is None)
+        error = job.exception()
+        if error is not None:
+            _LOGGER.debug("Reconnect attempt failed", exc_info=error)
+        throttle.release(error is None)
 
-    job = hass.async_add_executor_job(hub.reconnect)
-    job.add_done_callback(_release)
     try:
-        async with asyncio.timeout(_RECONNECT_TIMEOUT):
-            await asyncio.shield(job)
-    except asyncio.CancelledError:
-        raise
-    except TimeoutError:
-        _LOGGER.debug(
-            "Reconnect attempt timed out; still running in the background",
-            exc_info=True,
-        )
+        job = hass.async_add_executor_job(hub.reconnect)
     except Exception:
-        _LOGGER.debug("Reconnect attempt failed", exc_info=True)
+        throttle.release(False)
+        _LOGGER.debug("Reconnect attempt could not be started", exc_info=True)
+        return
+    job.add_done_callback(_done)
+
+
+def _skip_poll_during_reconnect(coordinator, throttle):
+    """Fail at once instead of queuing another thread behind the reconnect.
+
+    A coordinator that was healthy still reads: the reconnect may be for the other one.
+    """
+    if not coordinator.last_update_success and throttle.in_flight:
+        raise UpdateFailed("Reconnect in progress")
 
 
 class DLMSMeterDataCoordinator(DataUpdateCoordinator):
     """Coordinator for the fast-changing measurement data."""
 
     def __init__(self, hass, hub, reconnect_throttle, scan_interval, config_entry=None):
-        """Initialize the coordinator."""
         super().__init__(
             hass,
             _LOGGER,
@@ -124,6 +106,7 @@ class DLMSMeterDataCoordinator(DataUpdateCoordinator):
         self._reconnect_throttle = reconnect_throttle
 
     async def _async_update_data(self):
+        _skip_poll_during_reconnect(self, self._reconnect_throttle)
         try:
             async with asyncio.timeout(30):
                 data = await self.hass.async_add_executor_job(self.hub.read_all_data)
@@ -131,7 +114,7 @@ class DLMSMeterDataCoordinator(DataUpdateCoordinator):
             raise
         except Exception as err:
             _LOGGER.error("Meter data update failed: %s", err)
-            await _attempt_reconnect(self.hass, self.hub, self._reconnect_throttle)
+            _start_reconnect(self.hass, self.hub, self._reconnect_throttle)
             raise UpdateFailed(err) from err
         else:
             self._reconnect_throttle.reset()
@@ -139,10 +122,9 @@ class DLMSMeterDataCoordinator(DataUpdateCoordinator):
 
 
 class DLMSMeterConfigCoordinator(DataUpdateCoordinator):
-    """Coordinator for the slow-changing diagnostic/config data."""
+    """Coordinator for the slow-changing diagnostic data."""
 
     def __init__(self, hass, hub, reconnect_throttle, diag_scan_interval, config_entry=None):
-        """Initialize the coordinator."""
         super().__init__(
             hass,
             _LOGGER,
@@ -154,6 +136,7 @@ class DLMSMeterConfigCoordinator(DataUpdateCoordinator):
         self._reconnect_throttle = reconnect_throttle
 
     async def _async_update_data(self):
+        _skip_poll_during_reconnect(self, self._reconnect_throttle)
         try:
             async with asyncio.timeout(20):
                 data = await self.hass.async_add_executor_job(self.hub.read_all_config)
@@ -161,7 +144,7 @@ class DLMSMeterConfigCoordinator(DataUpdateCoordinator):
             raise
         except Exception as err:
             _LOGGER.error("Meter config update failed: %s", err)
-            await _attempt_reconnect(self.hass, self.hub, self._reconnect_throttle)
+            _start_reconnect(self.hass, self.hub, self._reconnect_throttle)
             raise UpdateFailed(err) from err
         else:
             self._reconnect_throttle.reset()

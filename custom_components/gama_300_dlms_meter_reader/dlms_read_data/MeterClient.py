@@ -3,19 +3,17 @@ import sys
 import traceback
 import json
 import threading
-#from gurux_serial import GXSerial
 from os import path
 
 import logging
 _LOGGER = logging.getLogger(__name__)
 
-sys.path.append(path.dirname(__file__)) # add current path to syspath so we can import dlms library and all imports inside dlms library will work
-sys.path.append(path.dirname(path.dirname(__file__))) # parent dir, for the pure device_info helper (no HA/gurux deps)
+sys.path.append(path.dirname(__file__))  # lets the bundled Gurux packages and their imports resolve
+sys.path.append(path.dirname(path.dirname(__file__)))  # parent dir, for the device_info helper
 
 from gurux_net import GXNet
 from gurux_dlms.enums import ObjectType
 from gurux_dlms.objects.GXDLMSObjectCollection import GXDLMSObjectCollection
-#from GXSettings import GXSettings
 from GXDLMSReader import GXDLMSReader
 from gurux_dlms.GXDLMSClient import GXDLMSClient
 from gurux_common.GXCommon import GXCommon
@@ -30,69 +28,66 @@ from gurux_dlms.secure.GXDLMSSecureClient import GXDLMSSecureClient
 from device_info import normalize_ldn_flag_id
 
 
-#from gurux_dlms.enums import InterfaceType, Authentication, Security, Standard
-#from gurux_dlms import GXDLMSClient
-#from gurux_dlms.secure import GXDLMSSecureClient
-#from gurux_dlms.GXByteBuffer import GXByteBuffer
-#from gurux_dlms.objects import GXDLMSObject
-from .gurux_common.enums import TraceLevel
-#from gurux_common.io import Parity, StopBits, BaudRate
-from .gurux_net.enums import NetworkType
-#from gurux_net import GXNet
-#from gurux_serial.GXSerial import GXSerial
+from gurux_common.enums import TraceLevel
+from gurux_net.enums import NetworkType
 
-import socket
+from ..connection import ConnectionSettings
+from ..const import TRANSPORT_SERIAL, TRANSPORT_TCP
+from .SerialxMedia import SerialxMedia
+
+
+# Longest HDLC information field offered to the meter.
+_MAX_INFO = 128
+
+
+def _create_media(connection: ConnectionSettings):
+    if connection.transport == TRANSPORT_TCP:
+        media = GXNet(NetworkType.TCP, connection.host, 0)
+        media.port = int(connection.port)
+        return media
+    if connection.transport == TRANSPORT_SERIAL:
+        return SerialxMedia(connection)
+    raise ValueError(f"Unsupported transport: {connection.transport!r}")
+
 
 class GXSettings:
-    #
-    # Constructor.
-    #
-    def __init__(self, host, port, serial):
+    def __init__(self, connection: ConnectionSettings, meter_serial):
         self.media = None
         self.trace = TraceLevel.INFO
         self.invocationCounter = None
         self.client = GXDLMSSecureClient(True)
-        #  Objects to read.
+        # Objects to read.
         self.readObjects = []
         self.outputFile = None
 
-        self.media = GXNet(NetworkType.TCP, host, 0)
-        self.media.port = int(port)
+        self.media = _create_media(connection)
         self.client.useLogicalNameReferencing = False
-        self.client.serverAddress = GXDLMSClient.getServerAddressFromSerialNumber(int(serial))
+        self.client.serverAddress = GXDLMSClient.getServerAddressFromSerialNumber(int(meter_serial))
         self.client.gbtWindowSize = int(1)
-        self.client.hdlcSettings.maxInfoRX = self.client.hdlcSettings.maxInfoTX = int(128)
-        #self.trace = TraceLevel.VERBOSE
+        self.client.hdlcSettings.maxInfoRX = self.client.hdlcSettings.maxInfoTX = _MAX_INFO
         self.trace = 0
 
 class MeterClientClosedError(RuntimeError):
-    """Raised by connect()/reconnect() on an instance retired via close().
-
-    Distinct from a plain connection failure so callers (and tests) can tell
-    "this instance is permanently done" apart from "this attempt failed but
-    the instance is still usable".
-    """
+    """Raised when connecting a client that was already closed."""
 
 
 class MeterClient:
     """Blocking DLMS client. Call from an executor thread, not the event loop.
 
-    Uses RLock so reconnect()/read_item() can call connect() while already
-    holding the lock without deadlocking.
+    Uses an RLock because reconnect() and read_item() call connect() while holding it.
     """
 
-    # Logical device name: optional, read at most once per association session.
+    # Logical device name, read once per session.
     _LDN_OBIS = "0.0.42.0.0.255"
     _LDN_OBIS_ATTR = 2
 
-    def __init__(self,host,port,serial):
-        self.settings=GXSettings(host,port,serial)
+    def __init__(self, connection: ConnectionSettings, meter_serial):
+        self.settings=GXSettings(connection, meter_serial)
         self.reader=GXDLMSReader(self.settings.client, self.settings.media, self.settings.trace, self.settings.invocationCounter)
         self.connected=False
         self.connecting=False
-        self.host=host
-        self.port=port
-        self.serial=serial
+        self.connection=connection
+        self.serial=meter_serial
         self._lock=threading.RLock()
         self._closed=False
         self._data_list_cache=None
@@ -104,18 +99,18 @@ class MeterClient:
         with self._lock:
             if self._closed:
                 raise MeterClientClosedError(
-                    f"MeterClient for {self.host}:{self.port} was closed and cannot reconnect"
+                    f"MeterClient for {self.connection.endpoint_label} was closed and cannot reconnect"
                 )
             self.connecting=True
-            # Cleared before every new attempt so a stale manufacturer never
-            # survives into a session that has not (yet) re-read it.
+            # Do not keep a manufacturer from a previous session.
             self._flag_id_cache=None
             try:
                 self.settings.media.open()
+                self._reset_hdlc_state()
                 self.reader.initializeConnection()
                 self.reader.getAssociationView()
                 self._read_logical_device_name()
-                self.connected=True # need to detect later if there were any errors during connection and define connected status based on this result
+                self.connected=True
             except Exception:
                 self.connected=False
                 self._close_transport()
@@ -123,17 +118,22 @@ class MeterClient:
             finally:
                 self.connecting=False
 
+    def _reset_hdlc_state(self):
+        """Forget the frame counters and limits of the previous association.
+
+        Without a DISC, after a failed connect, the meter would ignore the next AARQ.
+        """
+        self.settings.client.settings.resetFrameSequence()
+        hdlc = self.settings.client.hdlcSettings
+        hdlc.maxInfoTX = hdlc.maxInfoRX = _MAX_INFO
+        hdlc.windowSizeTX = hdlc.DEFAULT_WINDOWS_SIZE_TX
+        hdlc.windowSizeRX = hdlc.DEFAULT_WINDOWS_SIZE_RX
+
     def _read_logical_device_name(self):
-        """Optional read of the LDN (manufacturer FLAG ID), once per session.
+        """Read the logical device name, which holds the manufacturer FLAG ID.
 
-        Uses the association view findByLN() + a direct reader.read(), never
-        read_item(): read_item() connects when disconnected, which from here
-        (called before self.connected is set) would recurse into connect().
-
-        Object absent, access denied, or an unparseable payload just leaves
-        the manufacturer unknown -- optional metadata must not fail setup.
-        Anything else (transport-level) propagates to the caller's except
-        block, which is the existing connection-failure path.
+        read_item() cannot be used here: connected is not set yet, so it would call
+        connect() again. A missing or denied object is ignored; other errors propagate.
         """
         obj = self.settings.client.objects.findByLN(ObjectType.NONE, self._LDN_OBIS)
         if obj is None:
@@ -146,14 +146,11 @@ class MeterClient:
         self._flag_id_cache = normalize_ldn_flag_id(raw)
 
     def get_manufacturer_flag_id(self):
-        """Cached normalized FLAG ID from the logical device name, or None.
-
-        Pure memory accessor: no DLMS I/O, no lock, no network.
-        """
+        """Cached FLAG ID of the manufacturer, or None."""
         return self._flag_id_cache
 
     def _close_transport(self):
-        """Close media if open; never raises (safe from connect/disconnect)."""
+        """Close media if open; never raises."""
         try:
             media=self.settings.media
             if media is not None and media.isOpen():
@@ -175,23 +172,16 @@ class MeterClient:
                 self.connecting=False
 
     def reconnect(self):
-        """Teardown and connect again. Errors from connect() propagate."""
+        """Disconnect and connect again. Errors from connect() propagate."""
         with self._lock:
             self.disconnect()
             self.connect()
 
     def close(self):
-        """Retire this instance permanently: disconnect, then reject reconnects.
+        """Disconnect for good and refuse to connect again.
 
-        For teardown paths (unload/reload/failed setup) only, never for a
-        session that keeps being used afterwards. A coordinator poll whose
-        timer fired before its own shutdown-on-unload hook ran (the two are
-        not ordered against this instance's teardown) would otherwise see
-        is_connected() False on its next read and silently reconnect this
-        exact instance -- to an endpoint this entry no longer owns, right as
-        (or after) a new instance connects for the reloaded entry. Once
-        closed, connect() fails fast instead, and callers already treat a
-        failed reconnect as a normal outage (see sensor._attempt_reconnect).
+        Used on unload and failed setup: a late coordinator poll would otherwise
+        reconnect to an address this entry no longer uses.
         """
         with self._lock:
             self._closed=True
@@ -202,7 +192,6 @@ class MeterClient:
         return self.connected
 
     def online(self):
-        """Alias for is_connected()."""
         return self.is_connected()
 
     def GetMeterValue(self,val):
@@ -234,7 +223,7 @@ class MeterClient:
         return self.read_item(item, attr)
 
     def list_available_obis(self):
-        """Logical names present in the association view; no I/O (already fetched by connect())."""
+        """Logical names in the association view; no I/O, connect() already fetched it."""
         with self._lock:
             available = set()
             for obj in self.settings.client.objects:
@@ -250,10 +239,9 @@ class MeterClient:
             return available
 
     def filter_known(self, items):
-        """Drop items whose OBIS is absent from the association view.
+        """Drop items whose OBIS is not in the association view.
 
-        Trusted only when the view is non-empty: an empty or unreadable view
-        falls back to the full list so a connection hiccup never hides entities.
+        An empty or unreadable view keeps the full list, so entities are not lost.
         """
         try:
             available = self.list_available_obis()
@@ -272,7 +260,6 @@ class MeterClient:
         return res
 
     def read_all_data(self):
-        """Read all data OBIS values from the parameter list."""
         with self._lock:
             total_list=[]
             for item in self.filter_known(self.GetDataList()):
@@ -310,7 +297,6 @@ class MeterClient:
         return self.read_single_data(param)
 
     def read_all_config(self):
-        """Read all diagnostic/config OBIS values from the parameter list."""
         with self._lock:
             total_list=[]
             for item in self.filter_known(self.GetMeterConfigList()):
@@ -345,13 +331,13 @@ class MeterClient:
             meter_data_file.close()
 
     def GetDataList(self):
-        # Copies: callers mutate item['value']/['unit'] in place.
+        # Copies: callers change item['value'] and ['unit'].
         if self._data_list_cache is None:
             self._data_list_cache = self._load_json_file("meter_data.json")
         return [dict(item) for item in self._data_list_cache]
 
     def GetMeterConfigList(self):
-        # Copies: callers mutate item['value'] in place.
+        # Copies: callers change item['value'].
         if self._config_list_cache is None:
             self._config_list_cache = self._load_json_file("meter_param.json")
         return [dict(item) for item in self._config_list_cache]
@@ -364,8 +350,6 @@ class MeterClient:
         return precision
 
     def get_model(self):
-        #model_data=self.ReadSingleConfig('1.0.96.1.1.255')
-        #return model_data["value"]
         return "Meter Model"
 
     def get_firmware_version(self):

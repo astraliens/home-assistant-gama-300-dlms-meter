@@ -145,6 +145,9 @@ class GXNet(IGXMedia):
     def send(self, data, receiver=None):
         if not self.__socket:
             raise Exception("Invalid connection.")
+        #A retry on a lost connection would only wait for the timeout.
+        if self.__syncBase.exception:
+            raise self.__syncBase.exception
 
         if self.__trace == TraceLevel.VERBOSE:
             self.__notifyTrace(TraceEventArgs(TraceTypes.SENT, data))
@@ -197,6 +200,12 @@ class GXNet(IGXMedia):
             e = _NetReceiveEventArgs(buff, str(info[0]) + ":" + str(info[1]), s)
             self.__notifyReceived(e)
 
+    def __connectionLost(self, s, error):
+        #Not an error if close() was called. The socket is left for close().
+        if self.__socket is s:
+            self.__syncBase.exception = error
+            self.__syncBase.setReceived()
+
     #pylint: disable=broad-except
     def __listenerThread(self, s):
         while self.__socket and s:
@@ -211,11 +220,19 @@ class GXNet(IGXMedia):
                 elif self.server:
                     self.__notifyClientDisconnected(s.getpeername())
                     break
-            except ConnectionResetError:
+                elif self.protocol == NetworkType.TCP:
+                    self.__connectionLost(s, ConnectionResetError("Connection closed by the gateway."))
+                    break
+            except OSError as e:
                 if not self.server:
-                    #Server has close the connection.
-                    self.close()
-                break
+                    self.__connectionLost(s, e)
+                    break
+                if isinstance(e, ConnectionResetError):
+                    break
+                if self.__socket:
+                    traceback.print_exc()
+                else:
+                    break
             except Exception:
                 if self.__socket:
                     traceback.print_exc()
@@ -251,9 +268,10 @@ class GXNet(IGXMedia):
         try:
             with self.__syncBase.getSync():
                 self.__syncBase.resetLastPosition()
+                self.__syncBase.exception = None
 
             self.__notifyMediaStateChange(MediaState.OPENING)
-            if self.protocol == NetworkType.TCP or 1==1: # or condition is temporary solution to define why 2 objects with same value and not equal [<NetworkType.TCP: 1>, <NetworkType.TCP: 1>]
+            if self.protocol == NetworkType.TCP:
                 if self.server:
                     self.__socket = socket.socket(self.__getInet(self.__host_name), socket.SOCK_STREAM)
                     if self.__host_name:
@@ -285,9 +303,12 @@ class GXNet(IGXMedia):
                 if self.__socket:
                     tmp = self.__socket
                     self.__socket = None
-                    if not self.server:
-                        tmp.shutdown(socket.SHUT_RDWR)
-                    tmp.close()
+                    try:
+                        if not self.server:
+                            tmp.shutdown(socket.SHUT_RDWR)
+                    finally:
+                        #shutdown() fails after a reset, the socket must still be closed.
+                        tmp.close()
             except Exception:
                 pass
             try:

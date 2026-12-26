@@ -1,9 +1,4 @@
-"""Pure helpers for the entry.data hardware capability snapshot.
-
-The snapshot is discovered hardware metadata (which OBIS groups this exact
-meter answers for), not a user setting. No HA/DLMS imports: callers pass an
-already-fetched set of available OBIS strings.
-"""
+"""Which OBIS groups this meter provides, stored in entry.data."""
 from __future__ import annotations
 
 from typing import Any, Iterable
@@ -19,12 +14,7 @@ _SNAPSHOT_KEYS = ("frequency_obis", "voltage_obis", "active_power_obis")
 
 
 def discover_capabilities(available_obis: Iterable[str]) -> dict[str, Any]:
-    """Build a capability snapshot from a set of OBIS strings.
-
-    Used both for the live association view (online setup/reconfigure) and
-    for a legacy entry's own entity registry (offline capability inference)
-    -- the two sources are just different ways to obtain the same set.
-    """
+    """Build a capability snapshot from a set of OBIS strings."""
     available = set(available_obis)
     return {
         "version": CAPABILITY_SNAPSHOT_SCHEMA_VERSION,
@@ -35,9 +25,7 @@ def discover_capabilities(available_obis: Iterable[str]) -> dict[str, Any]:
 
 
 def is_valid_snapshot(snapshot: Any) -> bool:
-    """True for a well-formed, current-schema snapshot; False for anything
-    else (missing, malformed, or an unknown/future schema version) -- callers
-    fall back to registry inference rather than trusting a bad snapshot."""
+    """True if the snapshot is well formed and has the current schema version."""
     if not isinstance(snapshot, dict):
         return False
     if snapshot.get("version") != CAPABILITY_SNAPSHOT_SCHEMA_VERSION:

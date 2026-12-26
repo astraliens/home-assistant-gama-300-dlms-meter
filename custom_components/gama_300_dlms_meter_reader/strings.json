@@ -2,47 +2,105 @@
   "config": {
     "step": {
       "user": {
+        "title": "Connection type",
+        "menu_options": {
+          "user_tcp": "Network (TCP gateway)",
+          "user_serial": "Serial port (RS485 adapter)"
+        }
+      },
+      "user_tcp": {
+        "title": "Network connection",
         "data": {
-          "host": "[%key:common::config_flow::data::host%]",
-          "port": "[%key:common::config_flow::data::port%]",
+          "host": "Gateway address",
+          "port": "Gateway port",
           "serial": "Meter serial number",
-          "entity_type": "Suffix for entity names",
-          "username": "[%key:common::config_flow::data::username%]",
-          "password": "[%key:common::config_flow::data::password%]"
+          "entity_type": "Suffix for entity names"
         },
         "data_description": {
-          "host": "IP address or hostname of the meter gateway (for example an RS485-to-TCP converter).",
-          "port": "TCP port of the DLMS gateway (often 4059).",
-          "serial": "Serial number printed on the electricity meter. Used to identify this meter in Home Assistant.",
-          "entity_type": "Optional text appended to sensor names so several meters stay distinguishable. Use Default when only one meter is configured.",
-          "username": "DLMS client user name, if the meter requires authentication.",
-          "password": "DLMS password for the user above."
+          "host": "IP address or hostname of the gateway, for example an RS485 to TCP converter.",
+          "port": "TCP port the gateway listens on, often 4059.",
+          "serial": "The number printed on the meter.",
+          "entity_type": "Added to the end of sensor names to tell several meters apart. With one meter, keep Default."
+        }
+      },
+      "user_serial": {
+        "title": "Serial port connection",
+        "description": "The meter is connected to this machine through an RS485 adapter. GAMA meters normally use 9600 baud, 8 data bits, no parity and 1 stop bit.\n\nAfter setup, open the integration options and raise the live data interval to 10-30 seconds.\n\nIf the meter does not answer, check the serial number, the line settings and the A/B wires.",
+        "data": {
+          "serial_port": "Serial port",
+          "serial": "Meter serial number",
+          "entity_type": "Suffix for entity names",
+          "baud_rate": "Baud rate",
+          "data_bits": "Data bits",
+          "parity": "Parity",
+          "stop_bits": "Stop bits"
+        },
+        "data_description": {
+          "serial_port": "Path to the adapter. Prefer /dev/serial/by-id/..., it stays the same after a reboot.",
+          "serial": "The number printed on the meter.",
+          "entity_type": "Added to the end of sensor names to tell several meters apart. With one meter, keep Default.",
+          "baud_rate": "Must match the meter, usually 9600.",
+          "data_bits": "Usually 8.",
+          "parity": "Usually None.",
+          "stop_bits": "Usually 1."
         }
       },
       "reconfigure": {
-        "title": "Update meter connection",
-        "description": "Change the gateway address for meter {serial}. The device, its entities and their history stay exactly as they are; only the connection is redirected.",
+        "title": "Change meter connection",
+        "description": "How is meter {serial} connected now? The device, its entities and history will be kept.",
+        "menu_options": {
+          "reconfigure_tcp": "Network (TCP gateway)",
+          "reconfigure_serial": "Serial port (RS485 adapter)"
+        }
+      },
+      "reconfigure_tcp": {
+        "title": "Change meter connection",
+        "description": "Enter the new gateway address for meter {serial}. The device, its entities and history will be kept.",
         "data": {
-          "host": "[%key:common::config_flow::data::host%]",
-          "port": "[%key:common::config_flow::data::port%]"
+          "host": "Gateway address",
+          "port": "Gateway port"
         },
         "data_description": {
-          "host": "New IP address or hostname of the meter gateway.",
-          "port": "New TCP port of the DLMS gateway (often 4059)."
+          "host": "IP address or hostname of the gateway, for example an RS485 to TCP converter.",
+          "port": "TCP port the gateway listens on, often 4059."
+        }
+      },
+      "reconfigure_serial": {
+        "title": "Change meter connection",
+        "description": "Enter the serial port settings for meter {serial}. GAMA meters normally use 9600 baud, 8 data bits, no parity and 1 stop bit.\n\nFor a serial port, set the live data interval to 10-30 seconds in the integration options.\n\nThe device, its entities and history will be kept.",
+        "data": {
+          "serial_port": "Serial port",
+          "baud_rate": "Baud rate",
+          "data_bits": "Data bits",
+          "parity": "Parity",
+          "stop_bits": "Stop bits"
+        },
+        "data_description": {
+          "serial_port": "Path to the adapter. Prefer /dev/serial/by-id/..., it stays the same after a reboot.",
+          "baud_rate": "Must match the meter, usually 9600.",
+          "data_bits": "Usually 8.",
+          "parity": "Usually None.",
+          "stop_bits": "Usually 1."
         }
       }
     },
     "error": {
       "cannot_connect": "[%key:common::config_flow::error::cannot_connect%]",
-      "invalid_auth": "[%key:common::config_flow::error::invalid_auth%]",
       "unknown": "[%key:common::config_flow::error::unknown%]",
-      "entry_busy": "This meter connection is currently starting up or shutting down. Please try again in a few seconds."
+      "entry_busy": "The integration is still starting or stopping. Try again in a few seconds.",
+      "serial_port_not_found": "Serial port not found. Check the path and make sure the adapter is plugged in.",
+      "serial_port_permission_denied": "Home Assistant has no permission to open this serial port.",
+      "serial_port_in_use": "This serial port is already used by another meter or program.",
+      "serial_port_invalid": "Enter the full path to the device, for example /dev/serial/by-id/..., with no spaces before or after it.",
+      "serial_port_url_not_supported": "Network addresses do not work here. For them, choose the network (TCP gateway) connection.",
+      "not_a_serial_port": "This device is not a serial port.",
+      "serialx_missing": "The serialx library is missing, so serial ports are not available."
     },
     "abort": {
       "already_configured": "[%key:common::config_flow::abort::already_configured_device%]",
       "reconfigure_successful": "[%key:common::config_flow::abort::reconfigure_successful%]",
-      "wrong_meter": "The meter at this address has a different serial number than the one configured here. Add it as a new integration entry instead.",
-      "duplicate_meter_identity": "This meter serial number is already used by another config entry. Remove the duplicate entry before reconfiguring this one."
+      "wrong_meter": "A different meter answers here: its serial number does not match. To use that meter, add it as a new integration entry.",
+      "duplicate_meter_identity": "Another entry already uses this meter serial number. Remove the duplicate, then change the connection."
     }
   },
   "options": {
@@ -54,8 +112,8 @@
           "diag_scan_interval": "Diagnostic data interval (seconds)"
         },
         "data_description": {
-          "scan_interval": "How often to poll live measurements (voltage, power, energy...). Default 3, allowed range 3-3600.",
-          "diag_scan_interval": "How often to poll slow-changing diagnostic/config values. Default 600, allowed range 60-86400."
+          "scan_interval": "How often to read voltage, power, energy and other live values. From 3 to 3600, 3 by default. For a serial port, 10-30 is better.",
+          "diag_scan_interval": "How often to read values that rarely change, such as model and firmware. From 60 to 86400, 600 by default."
         }
       }
     }
@@ -88,24 +146,39 @@
       "maximum_phase_voltage": { "name": "Maximum phase voltage" }
     }
   },
+  "selector": {
+    "parity": {
+      "options": {
+        "none": "None",
+        "even": "Even",
+        "odd": "Odd"
+      }
+    }
+  },
   "exceptions": {
+    "serial_port_in_use": {
+      "message": "Serial port {path} is already used by {owner}."
+    },
+    "invalid_connection_settings": {
+      "message": "The saved connection settings are damaged ({field}: {reason}). Open Reconfigure and enter them again."
+    },
     "invalid_number": {
-      "message": "Value for {key} must be a finite number."
+      "message": "Value for {key} must be a number."
     },
     "invalid_frequency_range": {
-      "message": "Frequency limits must satisfy 0 < minimum < maximum <= 100 Hz."
+      "message": "Minimum frequency must be above 0 and below the maximum. The maximum must not exceed 100 Hz."
     },
     "invalid_voltage_range": {
-      "message": "Voltage thresholds must satisfy 0 <= grid outage threshold < minimum < maximum <= 500 V."
+      "message": "Voltage values must grow in this order: grid outage threshold, minimum, maximum. The maximum must not exceed 500 V."
     },
     "invalid_voltage_hysteresis": {
-      "message": "Voltage hysteresis must leave a valid recovery range: hysteresis >= 0, outage threshold + hysteresis <= minimum, and 2 x hysteresis < maximum - minimum."
+      "message": "Voltage hysteresis is too large or negative. It must not exceed the gap between the grid outage threshold and the minimum voltage, and must be less than half of the range between minimum and maximum."
     },
     "invalid_power_limit": {
-      "message": "Each active power limit must be a finite number greater than 0 W."
+      "message": "Each power limit must be greater than 0 W."
     },
     "invalid_power_hysteresis": {
-      "message": "Power hysteresis must be at least 0 W and less than the smallest active power limit."
+      "message": "Power hysteresis must be at least 0 W and less than the smallest power limit."
     }
   }
 }
